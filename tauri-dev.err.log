@@ -1,0 +1,22 @@
+     Running BeforeDevCommand (`npm run dev`)
+     Running DevCommand (`cargo  run --no-default-features --color always --`)
+        Info Watching C:\Users\yasir\Documents\Codex\2026-04-24\okay-i-want-to-build-a\src-tauri for changes...
+[1m[92m   Compiling[0m typenum v1.20.0
+[1m[92m   Compiling[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m generic-array v0.14.7
+[1m[96m    Building[0m [=======================> ] 387/396: generic…                                                            [1m[92m   Compiling[0m crypto-common v0.1.7
+[1m[92m   Compiling[0m block-buffer v0.10.4
+[1m[96m    Building[0m [=======================> ] 387/396: generic…[1m[96m    Building[0m [=======================> ] 388/396: crypto-…                                                            [1m[92m   Compiling[0m digest v0.10.7
+[1m[96m    Building[0m [=======================> ] 388/396: crypto-…[1m[96m    Building[0m [=======================> ] 389/396: digest,…[1m[96m    Building[0m [=======================> ] 390/396: digest                                                              [1m[92m   Compiling[0m sha2 v0.10.9
+[1m[96m    Building[0m [=======================> ] 390/396: sha2, d…[1m[96m    Building[0m [=======================> ] 391/396: sha2                                                                [1m[92m   Compiling[0m tauri-codegen v2.5.5
+[1m[96m    Building[0m [=======================> ] 391/396: sha2, t…[1m[96m    Building[0m [=======================> ] 392/396: tauri-c…                                                            [1m[92m   Compiling[0m tauri-macros v2.5.5
+[1m[96m    Building[0m [=======================> ] 393/396: tauri-m…                                                            [1m[92m   Compiling[0m tauri v2.10.3
+[1m[96m    Building[0m [=======================> ] 394/396: tauri                                                               [1m[92m   Compiling[0m bakery-pos v0.1.0 (C:\Users\yasir\Documents\Codex\2026-04-24\okay-i-want-to-build-a\src-tauri)
+[1m[96m    Building[0m [=======================> ] 395/396: bakery-…                                                            [1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 25.64s
+[1m[92m     Running[0m `target\debug\bakery-pos.exe`
+        Info File src-tauri\src\main.rs changed. Rebuilding application...
+     Running DevCommand (`cargo  run --no-default-features --color always --`)
+[1m[92m   Compiling[0m bakery-pos v0.1.0 (C:\Users\yasir\Documents\Codex\2026-04-24\okay-i-want-to-build-a\src-tauri)
+[1m[96m    Building[0m [=======================> ] 395/396: bakery-…                                                            [1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 4.17s
+[1m[92m     Running[0m `target\debug\bakery-pos.exe`
+[1m[91merror[0m: process didn't exit successfully: `target\debug\bakery-pos.exe` (exit code: 0xffffffff)

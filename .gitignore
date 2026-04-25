@@ -1,0 +1,8 @@
+node_modules/
+package-lock.json
+.env
+.env.*
+src-tauri/target/
+src-tauri/Cargo.lock
+src-tauri/Cargo.toml
+src-tauri/Cargo.lock
