@@ -430,7 +430,7 @@ impl AppDb {
     fn connect(app: &tauri::AppHandle) -> Result<Self, String> {
         let data_dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
-        let db_path = data_dir.join("bakery-pos.sqlite");
+        let db_path = data_dir.join("bakerypos.sqlite");
         let backups_dir = data_dir.join("backups");
         let images_dir = data_dir.join("product_images");
         fs::create_dir_all(&backups_dir).map_err(|err| err.to_string())?;
@@ -569,7 +569,7 @@ fn maybe_run_auto_backup(db: &AppDb) -> Result<(), String> {
     }
     let dest = db
         .backups_dir
-        .join(format!("bakery-pos-auto-{}.sqlite", backup_timestamp()));
+        .join(format!("bakerypos-auto-{}.sqlite", backup_timestamp()));
     db.backup_to_path(&dest)?;
     prune_old_backups(&db.backups_dir, MAX_BACKUP_FILES)?;
     Ok(())
@@ -641,7 +641,7 @@ fn create_backup_file(
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
     drop(conn);
-    let filename = format!("bakery-pos-{}.sqlite", backup_timestamp());
+    let filename = format!("bakerypos-{}.sqlite", backup_timestamp());
     let dest = db.backups_dir.join(&filename);
     db.backup_to_path(&dest)?;
     let bytes = fs::metadata(&dest).map_err(|e| e.to_string())?.len();
@@ -701,7 +701,7 @@ fn export_backup_to_path(
     let filename = dest
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("bakery-pos.sqlite")
+        .unwrap_or("bakerypos.sqlite")
         .to_string();
     let bytes = fs::metadata(&dest).map_err(|e| e.to_string())?.len();
     Ok(BackupCreatedInfo {
@@ -716,20 +716,23 @@ struct GoogleDriveStatus {
     connected: bool,
     auto_backup: bool,
     last_backup: Option<String>,
-    has_client_in_env: bool,
-    has_client_in_db: bool,
+    has_oauth_client: bool,
 }
 
-fn google_creds_in_env() -> bool {
-    let id = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_ID")
-        .ok()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let sec = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_SECRET")
-        .ok()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    id && sec
+fn load_dotenv_files() {
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(name) = cwd.file_name() {
+            if name == "src-tauri" {
+                if let Some(root) = cwd.parent() {
+                    let p = root.join(".env");
+                    if p.is_file() {
+                        let _ = dotenvy::from_path(p);
+                    }
+                }
+            }
+        }
+    }
+    let _ = dotenvy::dotenv();
 }
 
 #[tauri::command]
@@ -741,18 +744,6 @@ fn get_google_drive_status(
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
     }
-    let has_db_id = db
-        .get_kv(google_drive::K_CLIENT_ID)
-        .ok()
-        .flatten()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let has_db_sec = db
-        .get_kv(google_drive::K_CLIENT_SECRET)
-        .ok()
-        .flatten()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
     let connected = db
         .get_kv(google_drive::K_REFRESH)
         .ok()
@@ -775,38 +766,8 @@ fn get_google_drive_status(
         connected,
         auto_backup: auto,
         last_backup: last,
-        has_client_in_env: google_creds_in_env(),
-        has_client_in_db: has_db_id && has_db_sec,
+        has_oauth_client: google_drive::has_oauth_creds_in_env(),
     })
-}
-
-#[derive(Deserialize)]
-struct GoogleOAuthCredsInput {
-    actor: ActorInput,
-    client_id: String,
-    client_secret: String,
-}
-
-#[tauri::command]
-fn set_google_oauth_client(
-    input: GoogleOAuthCredsInput,
-    db: tauri::State<AppDb>,
-) -> Result<(), String> {
-    {
-        let conn = db.conn.lock();
-        require_roles(&conn, &input.actor, &["admin"])?;
-    }
-    if !google_creds_in_env() {
-        if input.client_id.trim().is_empty() {
-            db.remove_kv(google_drive::K_CLIENT_ID)?;
-        } else {
-            db.set_kv(google_drive::K_CLIENT_ID, input.client_id.trim())?;
-        }
-        if !input.client_secret.trim().is_empty() {
-            db.set_kv(google_drive::K_CLIENT_SECRET, input.client_secret.trim())?;
-        }
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -829,13 +790,19 @@ fn set_google_drive_auto(
 }
 
 #[tauri::command]
-fn google_drive_connect(input: AppDataInput, db: tauri::State<AppDb>) -> Result<String, String> {
+async fn google_drive_connect(app: tauri::AppHandle, input: AppDataInput) -> Result<String, String> {
     {
+        let db = app.state::<AppDb>();
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
     }
-    let db_ref: &AppDb = &*db;
-    google_drive::run_oauth_flow_sync(db_ref)
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = app2.state::<AppDb>();
+        google_drive::run_oauth_flow_sync(&*db)
+    })
+    .await
+    .map_err(|e| format!("OAuth: {e}"))?
 }
 
 #[tauri::command]
@@ -3266,7 +3233,6 @@ pub fn run() {
             export_backup_to_path,
             restore_from_backup_path,
             get_google_drive_status,
-            set_google_oauth_client,
             set_google_drive_auto,
             google_drive_connect,
             google_drive_disconnect,
@@ -3277,5 +3243,6 @@ pub fn run() {
 }
 
 fn main() {
+    load_dotenv_files();
     run();
 }

@@ -59,7 +59,6 @@ import {
   recordWaste,
   restoreFromBackupPath,
   setGoogleDriveAuto,
-  setGoogleOauthClient,
   setProductImage,
   voidInvoice,
   changeOwnPassword,
@@ -3059,10 +3058,10 @@ function SettingsView({
   const [paths, setPaths] = useState<{ database_path: string; backups_folder: string } | null>(null);
   const [backups, setBackups] = useState<BackupListItem[]>([]);
   const [gDrive, setGDrive] = useState<GoogleDriveStatus | null>(null);
-  const [clientId, setClientId] = useState("");
-  const [clientSecret, setClientSecret] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  /** When false, other settings actions are blocked; Google browser OAuth (`gdconnect`) does not block. */
+  const sectionBusy = busy != null && busy !== "gdconnect";
   const [appVersion, setAppVersion] = useState<string | null>(null);
 
   async function load() {
@@ -3107,7 +3106,7 @@ function SettingsView({
   }
 
   async function onExport() {
-    const defaultPath = `bakery-pos-backup-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.sqlite`;
+    const defaultPath = `bakerypos-backup-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.sqlite`;
     const dest = await save({
       title: "Export database backup",
       defaultPath,
@@ -3172,20 +3171,6 @@ function SettingsView({
     }
   }
 
-  async function onSaveGoogleCreds() {
-    setBusy("gdcreds");
-    try {
-      await setGoogleOauthClient({ actor, client_id: clientId, client_secret: clientSecret });
-      onNotice({ kind: "success", message: "Google OAuth credentials stored on this device." });
-      setClientSecret("");
-      await load();
-    } catch (error) {
-      onNotice({ kind: "error", message: getErrorMessage(error) });
-    } finally {
-      setBusy(null);
-    }
-  }
-
   async function onGoogleConnect() {
     setBusy("gdconnect");
     try {
@@ -3215,13 +3200,18 @@ function SettingsView({
   async function onCheckForUpdates() {
     setBusy("appupdate");
     try {
-      const update = await check();
+      const installed = await getVersion();
+      const update = await check({ timeout: 120_000 });
       if (update) {
         await update.downloadAndInstall();
         onNotice({ kind: "success", message: "Update installed. Relaunching…" });
         await relaunch();
       } else {
-        onNotice({ kind: "success", message: "You're on the latest version." });
+        onNotice({
+          kind: "success",
+          message:
+            `No update (installed ${installed}). The updater only sees a new version when the latest.json on your GitHub “Latest” release has a higher semver, that release is not a prerelease, and you bumped the app version before building.`
+        });
       }
     } catch (error) {
       onNotice({ kind: "error", message: getErrorMessage(error) });
@@ -3254,11 +3244,7 @@ function SettingsView({
           </div>
           <Database size={22} />
         </div>
-        <p className="backup-lede">
-          The app keeps a rolling store of <strong>SQLite</strong> files under the backups folder. On each launch, a new
-          automatic backup is created if the last one is older than <strong>24 hours</strong> (keeps up to{" "}
-          <strong>20</strong> files). Admin only.
-        </p>
+       
         {loading ? (
           <p className="muted">Loading paths…</p>
         ) : paths ? (
@@ -3274,16 +3260,16 @@ function SettingsView({
           </div>
         ) : null}
         <div className="backup-actions">
-          <button type="button" className="primary-action" disabled={!!busy} onClick={onBackupNow}>
+          <button type="button" className="primary-action" disabled={sectionBusy} onClick={onBackupNow}>
             {busy === "backup" ? "Working…" : "Backup now"}
           </button>
-          <button type="button" className="secondary-action" disabled={!!busy} onClick={onExport}>
+          <button type="button" className="secondary-action" disabled={sectionBusy} onClick={onExport}>
             {busy === "export" ? "Exporting…" : "Export to file…"}
           </button>
           <button
             type="button"
             className="secondary-action danger-ghost"
-            disabled={!!busy}
+            disabled={sectionBusy}
             onClick={onRestoreFromFile}
           >
             {busy === "restore" ? "Restoring…" : "Restore from file…"}
@@ -3294,7 +3280,7 @@ function SettingsView({
             <p className="eyebrow">On this device</p>
             <h4>Recent backup files</h4>
           </div>
-          <button type="button" className="icon-button" title="Refresh list" onClick={load} disabled={loading || !!busy}>
+          <button type="button" className="icon-button" title="Refresh list" onClick={load} disabled={loading || sectionBusy}>
             <RefreshCw size={16} className={loading ? "spin" : ""} />
           </button>
         </div>
@@ -3323,7 +3309,7 @@ function SettingsView({
                       <button
                         type="button"
                         className="secondary-action small"
-                        disabled={!!busy}
+                        disabled={sectionBusy}
                         onClick={() => onRestoreListItem(b.path, b.filename)}
                       >
                         Use this
@@ -3358,7 +3344,7 @@ function SettingsView({
           <button
             type="button"
             className="primary-action"
-            disabled={!!busy}
+            disabled={sectionBusy}
             onClick={onCheckForUpdates}
           >
             {busy === "appupdate" ? "Checking…" : "Check for updates"}
@@ -3374,13 +3360,7 @@ function SettingsView({
           </div>
           <Cloud size={22} />
         </div>
-        <p className="backup-lede">
-          Add a <strong>Desktop</strong> OAuth client in Google Cloud, enable the <strong>Google Drive API</strong>, and
-          set the redirect URI to <code className="path-line">http://127.0.0.1:53421/</code>. The app uses the{" "}
-          <code>drive.file</code> scope (files the app creates). Backups go to a folder named{" "}
-          <strong>Bakery POS Backups</strong>. Optional: set <code>BAKERY_GOOGLE_OAUTH_CLIENT_ID</code> and{" "}
-          <code>BAKERY_GOOGLE_OAUTH_CLIENT_SECRET</code> in the environment to avoid storing them in the database.
-        </p>
+      
         {gDrive == null && !loading ? (
           <p className="muted">Could not load Google Drive status.</p>
         ) : (
@@ -3396,52 +3376,23 @@ function SettingsView({
                     Last upload: {new Date(gDrive.last_backup).toLocaleString()}
                   </p>
                 ) : null}
-                {gDrive?.has_client_in_env ? (
+                {gDrive?.has_oauth_client ? (
                   <p className="muted" style={{ margin: "0.35rem 0 0" }}>
-                    Using OAuth client from environment (not the fields below).
+                    OAuth app credentials are set from the environment; you only sign in with your own Google account below.
                   </p>
-                ) : gDrive?.has_client_in_db ? (
-                  <p className="muted" style={{ margin: "0.35rem 0 0" }}>
-                    Client ID/secret are saved locally (secret field stays empty until you re-enter it).
+                ) : (
+                  <p className="muted" style={{ margin: "0.35rem 0 0", color: "var(--text-danger, #b45309)" }}>
+                    The desktop OAuth client ID and secret must be set in a <code>.env</code> file or system environment
+                    (see app README), then the app must be restarted. You cannot connect until that is done.
                   </p>
-                ) : null}
+                )}
               </div>
-            </div>
-            <div className="settings-grid" style={{ marginTop: "0.75rem" }}>
-              <label>
-                Google OAuth client ID
-                <input
-                  value={clientId}
-                  onChange={(e) => setClientId(e.target.value)}
-                  disabled={gDrive?.has_client_in_env || busy !== null}
-                  placeholder="e.g. xxx.apps.googleusercontent.com"
-                />
-              </label>
-              <label>
-                Google OAuth client secret
-                <input
-                  type="password"
-                  value={clientSecret}
-                  onChange={(e) => setClientSecret(e.target.value)}
-                  autoComplete="off"
-                  disabled={gDrive?.has_client_in_env || busy !== null}
-                  placeholder="Leave blank to keep existing"
-                />
-              </label>
             </div>
             <div className="backup-actions" style={{ marginTop: "0.5rem" }}>
               <button
                 type="button"
-                className="secondary-action"
-                disabled={!!busy || gDrive?.has_client_in_env}
-                onClick={onSaveGoogleCreds}
-              >
-                {busy === "gdcreds" ? "Saving…" : "Save OAuth credentials"}
-              </button>
-              <button
-                type="button"
                 className="primary-action"
-                disabled={!!busy}
+                disabled={!!busy || !gDrive?.has_oauth_client}
                 onClick={onGoogleConnect}
               >
                 {busy === "gdconnect" ? "Complete sign-in in browser…" : "Connect Google account"}

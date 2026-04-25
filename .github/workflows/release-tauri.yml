@@ -1,8 +1,7 @@
 # Builds the Windows app and creates a release on *this* GitHub repo.
 #
-# Why no release on yasirijaz/bakeryApp?
-#   - Pushing tags to origin https://github.com/.../BakeryPOS creates releases on BakeryPOS, not bakeryApp.
-#   - Point origin at bakeryApp, or: git remote add bakeryapp https://github.com/yasirijaz/bakeryApp.git
+# The app loads updates from: package.json → repository (must match) + tauri.conf.json → plugins.updater.endpoints
+#   - Tags/releases are created on the repo you push to; keep package.json "repository" and tauri "endpoints" in sync.
 #   - Commit and push this file so Actions exists on the server (Settings → Actions enabled).
 #   - Repo secret: Settings → Secrets → TAURI_SIGNING_PRIVATE_KEY = full text of minisign private key (not a GitHub PAT).
 #

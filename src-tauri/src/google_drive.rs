@@ -23,8 +23,6 @@ const FOLDER_NAME: &str = "Bakery POS Backups";
 const SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const MAX_AUTO_INTERVAL_SECS: i64 = 6 * 3600;
 
-pub const K_CLIENT_ID: &str = "google_oauth_client_id";
-pub const K_CLIENT_SECRET: &str = "google_oauth_client_secret";
 pub const K_REFRESH: &str = "google_oauth_refresh_token";
 pub const K_AUTO: &str = "google_drive_auto_backup";
 pub const K_LAST_BACKUP: &str = "google_last_backup_at";
@@ -40,30 +38,48 @@ struct GoogFile {
     id: String,
 }
 
-pub fn resolve_client_credentials(db: &AppDb) -> Result<(String, String), String> {
-    let from_id = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let from_secret = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    if let (Some(a), Some(b)) = (from_id, from_secret) {
-        return Ok((a, b));
+/// BAKERY_* is preferred; GOOGLE_* matches common Vite / `.env` names.
+const ENV_CLIENT_ID_KEYS: &[&str] = &[
+    "BAKERY_GOOGLE_OAUTH_CLIENT_ID",
+    "GOOGLE_OAUTH_CLIENT_ID",
+    "GOOGLE_CLIENT_ID",
+];
+const ENV_CLIENT_SECRET_KEYS: &[&str] = &[
+    "BAKERY_GOOGLE_OAUTH_CLIENT_SECRET",
+    "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GOOGLE_CLIENT_SECRET",
+];
+
+fn first_nonempty_env(key_names: &[&str]) -> Option<String> {
+    for k in key_names {
+        if let Ok(v) = std::env::var(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
     }
-    let id = db
-        .get_kv(K_CLIENT_ID)?
-        .ok_or("Configure Google OAuth Client ID and Secret in Settings, or set BAKERY_GOOGLE_OAUTH_CLIENT_ID and BAKERY_GOOGLE_OAUTH_CLIENT_SECRET.")?
-        .trim()
-        .to_string();
-    let secret = db
-        .get_kv(K_CLIENT_SECRET)?
-        .ok_or("Google Client Secret is missing.")?
-        .trim()
-        .to_string();
-    if id.is_empty() || secret.is_empty() {
-        return Err("Google OAuth client ID or secret is empty.".to_string());
-    }
-    Ok((id, secret))
+    None
+}
+
+/// OAuth app ID + secret from the process environment (after `.env` load in `main`).
+pub fn oauth_pair_from_env() -> Option<(String, String)> {
+    let id = first_nonempty_env(ENV_CLIENT_ID_KEYS)?;
+    let secret = first_nonempty_env(ENV_CLIENT_SECRET_KEYS)?;
+    Some((id, secret))
+}
+
+pub fn has_oauth_creds_in_env() -> bool {
+    oauth_pair_from_env().is_some()
+}
+
+/// OAuth **app** credentials come only from the environment (or `.env` loaded at startup), not from the DB or UI.
+pub fn resolve_client_credentials(_db: &AppDb) -> Result<(String, String), String> {
+    oauth_pair_from_env().ok_or_else(|| {
+        "Set BAKERY_GOOGLE_OAUTH_CLIENT_ID and BAKERY_GOOGLE_OAUTH_CLIENT_SECRET (or GOOGLE_CLIENT_ID and \
+         GOOGLE_CLIENT_SECRET) in the environment or a `.env` file next to the app, then restart."
+            .to_string()
+    })
 }
 
 fn url_encode(s: &str) -> String {
@@ -326,7 +342,7 @@ fn find_or_create_folder(access: &str) -> Result<String, String> {
 pub fn upload_db_backup(db: &AppDb, app: &tauri::AppHandle) -> Result<String, String> {
     let access = get_access_token(db)?;
     let folder = find_or_create_folder(&access)?;
-    let name = format!("bakery-pos-{}.sqlite", crate::backup_timestamp());
+    let name = format!("bakerypos-{}.sqlite", crate::backup_timestamp());
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let temp: PathBuf = data_dir.join(format!(".upload-{name}"));
     db.backup_to_path(&temp).map_err(|e| e.to_string())?;

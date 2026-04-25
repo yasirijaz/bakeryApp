@@ -1,6 +1,6 @@
 [package]
-name = "bakery-pos"
-version = "0.1.0"
+name = "bakerypos"
+version = "0.1.4"
 description = "Offline-first bakery point of sale"
 authors = ["yasir"]
 edition = "2021"
@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.22"
+dotenvy = "0.15"
 opener = "0.7"
 parking_lot = "0.12"
 rand = "0.8"

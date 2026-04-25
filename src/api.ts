@@ -258,20 +258,11 @@ export interface GoogleDriveStatus {
   connected: boolean;
   auto_backup: boolean;
   last_backup: string | null;
-  has_client_in_env: boolean;
-  has_client_in_db: boolean;
+  has_oauth_client: boolean;
 }
 
 export function getGoogleDriveStatus(input: { actor: ActorInput }): Promise<GoogleDriveStatus> {
   return invoke("get_google_drive_status", { input });
-}
-
-export function setGoogleOauthClient(input: {
-  actor: ActorInput;
-  client_id: string;
-  client_secret: string;
-}): Promise<void> {
-  return invoke("set_google_oauth_client", { input });
 }
 
 export function setGoogleDriveAuto(input: { actor: ActorInput; enabled: boolean }): Promise<void> {

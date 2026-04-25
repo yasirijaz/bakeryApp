@@ -104,10 +104,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
-name = "bakery-pos"
-version = "0.1.0"
+name = "bakerypos"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
+ "dotenvy",
  "opener",
  "parking_lot",
  "rand 0.8.6",
@@ -723,6 +724,12 @@ dependencies = [
  "selectors 0.36.1",
  "tendril 0.5.0",
 ]
+
+[[package]]
+name = "dotenvy"
+version = "0.15.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "dpi"

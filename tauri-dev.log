@@ -1,9 +1,9 @@
 
-> bakery-pos@0.1.0 tauri:dev
+> bakerypos@0.1.0 tauri:dev
 > tauri dev
 
 
-> bakery-pos@0.1.0 dev
+> bakerypos@0.1.0 dev
 > vite --host 127.0.0.1 --port 1420
 
 
