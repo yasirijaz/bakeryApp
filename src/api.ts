@@ -152,3 +152,81 @@ export function recordWaste(input: WasteInput): Promise<WasteEntry> {
 export function recordExpense(input: ExpenseInput): Promise<Expense> {
   return invoke("record_expense", { input });
 }
+
+export interface BackupPathsInfo {
+  database_path: string;
+  backups_folder: string;
+}
+
+export interface BackupCreatedInfo {
+  path: string;
+  filename: string;
+  bytes: number;
+}
+
+export interface BackupListItem {
+  path: string;
+  filename: string;
+  bytes: number;
+  modified: string;
+}
+
+export function getBackupPaths(input: { actor: ActorInput }): Promise<BackupPathsInfo> {
+  return invoke("get_backup_paths", { input });
+}
+
+export function createBackupFile(input: { actor: ActorInput }): Promise<BackupCreatedInfo> {
+  return invoke("create_backup_file", { input });
+}
+
+export function listBackupFiles(input: { actor: ActorInput }): Promise<BackupListItem[]> {
+  return invoke("list_backup_files", { input });
+}
+
+export function exportBackupToPath(input: { actor: ActorInput; dest_path: string }): Promise<BackupCreatedInfo> {
+  return invoke("export_backup_to_path", { input });
+}
+
+export function restoreFromBackupPath(input: { actor: ActorInput; source_path: string }): Promise<void> {
+  return invoke("restore_from_backup_path", { input });
+}
+
+export function voidInvoice(input: { actor: ActorInput; sale_id: string; reason?: string }): Promise<Sale> {
+  return invoke("void_sale", { input });
+}
+
+export interface GoogleDriveStatus {
+  connected: boolean;
+  auto_backup: boolean;
+  last_backup: string | null;
+  has_client_in_env: boolean;
+  has_client_in_db: boolean;
+}
+
+export function getGoogleDriveStatus(input: { actor: ActorInput }): Promise<GoogleDriveStatus> {
+  return invoke("get_google_drive_status", { input });
+}
+
+export function setGoogleOauthClient(input: {
+  actor: ActorInput;
+  client_id: string;
+  client_secret: string;
+}): Promise<void> {
+  return invoke("set_google_oauth_client", { input });
+}
+
+export function setGoogleDriveAuto(input: { actor: ActorInput; enabled: boolean }): Promise<void> {
+  return invoke("set_google_drive_auto", { input });
+}
+
+export function googleDriveConnect(input: { actor: ActorInput }): Promise<string> {
+  return invoke("google_drive_connect", { input });
+}
+
+export function googleDriveDisconnect(input: { actor: ActorInput }): Promise<void> {
+  return invoke("google_drive_disconnect", { input });
+}
+
+export function googleDriveBackupNow(input: { actor: ActorInput }): Promise<string> {
+  return invoke("google_drive_backup_now", { input });
+}

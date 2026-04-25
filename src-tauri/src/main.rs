@@ -1,13 +1,23 @@
+mod google_drive;
+
 use parking_lot::Mutex;
+use rusqlite::backup::Backup;
+use rusqlite::OptionalExtension;
+use rusqlite::OpenFlags;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 use tauri::Manager;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
-struct AppDb {
+pub(crate) struct AppDb {
+    db_path: PathBuf,
+    backups_dir: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -75,6 +85,9 @@ struct Sale {
     cashier: String,
     customer_name: Option<String>,
     customer_phone: Option<String>,
+    voided_at: Option<String>,
+    void_reason: Option<String>,
+    voided_by: Option<String>,
     items: Vec<SaleLine>,
 }
 
@@ -178,6 +191,13 @@ struct SaleInput {
     customer_name: Option<String>,
     customer_phone: Option<String>,
     cashier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VoidSaleInput {
+    actor: ActorInput,
+    sale_id: String,
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,15 +353,442 @@ impl AppDb {
         let data_dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
         let db_path = data_dir.join("bakery-pos.sqlite");
-        let conn = Connection::open(db_path).map_err(|err| err.to_string())?;
+        let backups_dir = data_dir.join("backups");
+        fs::create_dir_all(&backups_dir).map_err(|err| err.to_string())?;
+        let conn = Connection::open(&db_path).map_err(|err| err.to_string())?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|err| err.to_string())?;
         migrate(&conn)?;
         seed(&conn)?;
         Ok(Self {
+            db_path,
+            backups_dir,
             conn: Mutex::new(conn),
         })
     }
+
+    fn backup_to_path(&self, dest: &Path) -> Result<(), String> {
+        let g = self.conn.lock();
+        let mut dest_conn = Connection::open(dest).map_err(|e| e.to_string())?;
+        let backup = Backup::new(&*g, &mut dest_conn).map_err(|e| e.to_string())?;
+        backup
+            .run_to_completion(5, Duration::from_millis(200), None)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn get_kv(&self, key: &str) -> Result<Option<String>, String> {
+        let c = self.conn.lock();
+        let mut s = c
+            .prepare("SELECT value FROM app_kv WHERE key = ?1")
+            .map_err(|e| e.to_string())?;
+        s.query_row([key], |row| row.get(0))
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn set_kv(&self, key: &str, value: &str) -> Result<(), String> {
+        let c = self.conn.lock();
+        c.execute(
+            "INSERT INTO app_kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_kv(&self, key: &str) -> Result<(), String> {
+        let c = self.conn.lock();
+        c.execute("DELETE FROM app_kv WHERE key = ?1", params![key])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn validate_sqlite_backup_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err("The selected file does not exist or is not a file.".to_string());
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Not a valid SQLite file: {e}"))?;
+    conn.query_row("SELECT 1 FROM users LIMIT 1", [], |_| Ok(()))
+        .map_err(|_| "This file does not look like a Bakery POS database (no users).".to_string())?;
+    Ok(())
+}
+
+/// Safe filename: `2026-04-25-143022`
+pub(crate) fn backup_timestamp() -> String {
+    let t = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+        t.year(),
+        u8::from(t.month()),
+        t.day(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    )
+}
+
+const AUTO_BACKUP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_BACKUP_FILES: usize = 20;
+
+fn prune_old_backups(dir: &Path, keep: usize) -> Result<(), String> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = fs::read_dir(dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "sqlite"))
+        .filter_map(|p| p.metadata().ok().and_then(|m| m.modified().ok()).map(|t| (t, p)))
+        .collect();
+    files.sort_by_key(|(t, _)| *t);
+    let to_remove = files.len().saturating_sub(keep);
+    for (_, path) in files.into_iter().take(to_remove) {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
+/// Runs at startup: if the newest automatic backup in `backups/` is older than 24h, create one and trim old files.
+fn maybe_run_auto_backup(db: &AppDb) -> Result<(), String> {
+    let mut mtime: Option<std::time::SystemTime> = None;
+    if let Ok(dir) = fs::read_dir(&db.backups_dir) {
+        for e in dir.filter_map(|e| e.ok()) {
+            let p = e.path();
+            if p.extension() != Some(std::ffi::OsStr::new("sqlite")) {
+                continue;
+            }
+            if let Ok(meta) = p.metadata() {
+                if let Ok(t) = meta.modified() {
+                    mtime = Some(match mtime {
+                        None => t,
+                        Some(a) if t > a => t,
+                        Some(a) => a,
+                    });
+                }
+            }
+        }
+    }
+    let need = match mtime {
+        None => true,
+        Some(t) => t.elapsed().map(|a| a > AUTO_BACKUP_MAX_AGE).unwrap_or(true),
+    };
+    if !need {
+        return Ok(());
+    }
+    let dest = db
+        .backups_dir
+        .join(format!("bakery-pos-auto-{}.sqlite", backup_timestamp()));
+    db.backup_to_path(&dest)?;
+    prune_old_backups(&db.backups_dir, MAX_BACKUP_FILES)?;
+    Ok(())
+}
+
+fn system_time_rfc3339(t: std::time::SystemTime) -> String {
+    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    if let Some(offset) = OffsetDateTime::UNIX_EPOCH
+        .checked_add(time::Duration::new(
+            d.as_secs() as i64,
+            d.subsec_nanos() as i32,
+        ))
+    {
+        return offset.format(&Rfc3339).unwrap_or_default();
+    }
+    String::new()
+}
+
+#[derive(Serialize)]
+struct BackupPathsInfo {
+    database_path: String,
+    backups_folder: String,
+}
+
+#[derive(Serialize)]
+struct BackupCreatedInfo {
+    path: String,
+    filename: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct BackupListItem {
+    path: String,
+    filename: String,
+    bytes: u64,
+    modified: String,
+}
+
+#[derive(Deserialize)]
+struct RestorePathInput {
+    actor: ActorInput,
+    source_path: String,
+}
+
+#[derive(Deserialize)]
+struct ExportBackupInput {
+    actor: ActorInput,
+    dest_path: String,
+}
+
+#[tauri::command]
+fn get_backup_paths(input: AppDataInput, db: tauri::State<AppDb>) -> Result<BackupPathsInfo, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    drop(conn);
+    Ok(BackupPathsInfo {
+        database_path: db.db_path.to_string_lossy().into(),
+        backups_folder: db.backups_dir.to_string_lossy().into(),
+    })
+}
+
+#[tauri::command]
+fn create_backup_file(input: AppDataInput, db: tauri::State<AppDb>) -> Result<BackupCreatedInfo, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    drop(conn);
+    let filename = format!("bakery-pos-{}.sqlite", backup_timestamp());
+    let dest = db.backups_dir.join(&filename);
+    db.backup_to_path(&dest)?;
+    let bytes = fs::metadata(&dest).map_err(|e| e.to_string())?.len();
+    prune_old_backups(&db.backups_dir, MAX_BACKUP_FILES)?;
+    Ok(BackupCreatedInfo {
+        path: dest.to_string_lossy().into(),
+        filename,
+        bytes,
+    })
+}
+
+#[tauri::command]
+fn list_backup_files(input: AppDataInput, db: tauri::State<AppDb>) -> Result<Vec<BackupListItem>, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    drop(conn);
+    let mut out = Vec::new();
+    for e in fs::read_dir(&db.backups_dir).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let p = e.path();
+        if p.extension() != Some(std::ffi::OsStr::new("sqlite")) {
+            continue;
+        }
+        let meta = p.metadata().map_err(|e| e.to_string())?;
+        let mod_time = meta.modified().map_err(|e| e.to_string())?;
+        out.push(BackupListItem {
+            path: p.to_string_lossy().into(),
+            filename: p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.sqlite")
+                .to_string(),
+            bytes: meta.len(),
+            modified: system_time_rfc3339(mod_time),
+        });
+    }
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    Ok(out)
+}
+
+#[tauri::command]
+fn export_backup_to_path(input: ExportBackupInput, db: tauri::State<AppDb>) -> Result<BackupCreatedInfo, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    drop(conn);
+    let dest = PathBuf::from(input.dest_path.trim());
+    if let Some(p) = dest.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    db.backup_to_path(&dest)?;
+    let filename = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("bakery-pos.sqlite")
+        .to_string();
+    let bytes = fs::metadata(&dest).map_err(|e| e.to_string())?.len();
+    Ok(BackupCreatedInfo {
+        path: dest.to_string_lossy().into(),
+        filename,
+        bytes,
+    })
+}
+
+#[derive(Serialize)]
+struct GoogleDriveStatus {
+    connected: bool,
+    auto_backup: bool,
+    last_backup: Option<String>,
+    has_client_in_env: bool,
+    has_client_in_db: bool,
+}
+
+fn google_creds_in_env() -> bool {
+    let id = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_ID")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let sec = std::env::var("BAKERY_GOOGLE_OAUTH_CLIENT_SECRET")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    id && sec
+}
+
+#[tauri::command]
+fn get_google_drive_status(
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<GoogleDriveStatus, String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    let has_db_id = db
+        .get_kv(google_drive::K_CLIENT_ID)
+        .ok()
+        .flatten()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_db_sec = db
+        .get_kv(google_drive::K_CLIENT_SECRET)
+        .ok()
+        .flatten()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let connected = db
+        .get_kv(google_drive::K_REFRESH)
+        .ok()
+        .flatten()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let auto = db
+        .get_kv(google_drive::K_AUTO)
+        .ok()
+        .flatten()
+        .map(|s| s == "1")
+        .unwrap_or(false);
+    let last = db
+        .get_kv(google_drive::K_LAST_BACKUP)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Ok(GoogleDriveStatus {
+        connected,
+        auto_backup: auto,
+        last_backup: last,
+        has_client_in_env: google_creds_in_env(),
+        has_client_in_db: has_db_id && has_db_sec,
+    })
+}
+
+#[derive(Deserialize)]
+struct GoogleOAuthCredsInput {
+    actor: ActorInput,
+    client_id: String,
+    client_secret: String,
+}
+
+#[tauri::command]
+fn set_google_oauth_client(input: GoogleOAuthCredsInput, db: tauri::State<AppDb>) -> Result<(), String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    if !google_creds_in_env() {
+        if input.client_id.trim().is_empty() {
+            db.remove_kv(google_drive::K_CLIENT_ID)?;
+        } else {
+            db.set_kv(google_drive::K_CLIENT_ID, input.client_id.trim())?;
+        }
+        if !input.client_secret.trim().is_empty() {
+            db.set_kv(google_drive::K_CLIENT_SECRET, input.client_secret.trim())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct GoogleDriveAutoInput {
+    actor: ActorInput,
+    enabled: bool,
+}
+
+#[tauri::command]
+fn set_google_drive_auto(input: GoogleDriveAutoInput, db: tauri::State<AppDb>) -> Result<(), String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    db.set_kv(google_drive::K_AUTO, if input.enabled { "1" } else { "0" })?;
+    Ok(())
+}
+
+#[tauri::command]
+fn google_drive_connect(
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<String, String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    let db_ref: &AppDb = &*db;
+    google_drive::run_oauth_flow_sync(db_ref)
+}
+
+#[tauri::command]
+fn google_drive_disconnect(input: AppDataInput, db: tauri::State<AppDb>) -> Result<(), String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    let _ = db.remove_kv(google_drive::K_REFRESH);
+    let _ = db.set_kv(google_drive::K_AUTO, "0");
+    let _ = db.remove_kv(google_drive::K_LAST_BACKUP);
+    Ok(())
+}
+
+#[tauri::command]
+fn google_drive_backup_now(
+    app: tauri::AppHandle,
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<String, String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    let name = google_drive::upload_db_backup(&*db, &app)?;
+    Ok(name)
+}
+
+#[tauri::command]
+fn restore_from_backup_path(input: RestorePathInput, db: tauri::State<AppDb>) -> Result<(), String> {
+    {
+        let conn = db.conn.lock();
+        require_roles(&conn, &input.actor, &["admin"])?;
+    }
+    let source = PathBuf::from(input.source_path.trim());
+    validate_sqlite_backup_file(&source)?;
+    {
+        let mut g = db.conn.lock();
+        let mem = Connection::open(":memory:").map_err(|e| e.to_string())?;
+        let old = std::mem::replace(&mut *g, mem);
+        drop(old);
+    }
+    fs::copy(&source, &db.db_path).map_err(|e| e.to_string())?;
+    {
+        let mut g = db.conn.lock();
+        let new_conn = Connection::open(&db.db_path).map_err(|e| e.to_string())?;
+        new_conn
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+        migrate(&new_conn)?;
+        seed(&new_conn)?;
+        *g = new_conn;
+    }
+    Ok(())
 }
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -462,10 +909,18 @@ fn migrate(conn: &Connection) -> Result<(), String> {
 
         CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at);
         CREATE INDEX IF NOT EXISTS idx_inventory_movements_created_at ON inventory_movements(created_at);
+
+        CREATE TABLE IF NOT EXISTS app_kv (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         "#,
     )
     .map_err(|err| err.to_string())?;
 
+    ensure_column(conn, "sales", "voided_at", "TEXT")?;
+    ensure_column(conn, "sales", "void_reason", "TEXT")?;
+    ensure_column(conn, "sales", "voided_by", "TEXT")?;
     ensure_column(conn, "raw_materials", "active", "INTEGER NOT NULL DEFAULT 1")?;
     Ok(())
 }
@@ -1115,7 +1570,145 @@ fn create_sale(input: SaleInput, db: tauri::State<AppDb>) -> Result<Sale, String
         cashier,
         customer_name: input.customer_name,
         customer_phone: input.customer_phone,
+        voided_at: None,
+        void_reason: None,
+        voided_by: None,
         items: sale_lines,
+    })
+}
+
+#[tauri::command]
+fn void_sale(input: VoidSaleInput, db: tauri::State<AppDb>) -> Result<Sale, String> {
+    let reason_trim = input
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut conn = db.conn.lock();
+    let user = require_roles(&conn, &input.actor, &["admin", "manager"])?;
+    let void_at = now();
+    let void_by = user.display_name.clone();
+    {
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let voided: Option<String> = match tx
+            .query_row(
+                "SELECT voided_at FROM sales WHERE id = ?1",
+                params![input.sale_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            None => return Err("Invoice not found".into()),
+            Some(ats) => ats,
+        };
+        if voided.is_some() {
+            return Err("This invoice is already voided".into());
+        }
+        let lines: Vec<(String, f64)> = {
+            let mut stmt = tx
+                .prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?1")
+                .map_err(|e| e.to_string())?;
+            let v: Vec<(String, f64)> = stmt
+                .query_map(params![input.sale_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+            v
+        };
+        if lines.is_empty() {
+            return Err("Invoice has no line items".into());
+        }
+        for (product_id, quantity) in &lines {
+            let changed = tx
+                .execute(
+                    "UPDATE products SET stock = stock + ?1 WHERE id = ?2",
+                    params![quantity, product_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err(format!(
+                    "Product {product_id} is missing; cannot void this invoice safely"
+                ));
+            }
+            tx.execute(
+                r#"
+                INSERT INTO inventory_movements
+                    (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                VALUES (?1, 'product', ?2, 'in', ?3, 'invoice void', ?4, ?5)
+                "#,
+                params![new_id(), product_id, quantity, input.sale_id, void_at],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let n = tx
+            .execute(
+                "UPDATE sales SET voided_at = ?1, void_reason = ?2, voided_by = ?3 WHERE id = ?4 AND voided_at IS NULL",
+                params![
+                    void_at,
+                    reason_trim,
+                    void_by,
+                    input.sale_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("Could not void invoice (already voided or not found)".into());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    load_sale_by_id(&conn, &input.sale_id)
+}
+
+fn load_sale_by_id(conn: &Connection, sale_id: &str) -> Result<Sale, String> {
+    let row = conn
+        .query_row(
+            r#"
+            SELECT id, invoice_no, created_at, subtotal, discount, total, payment_method, cashier, customer_name, customer_phone,
+                   voided_at, void_reason, voided_by
+            FROM sales
+            WHERE id = ?1
+            "#,
+            params![sale_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                ))
+            },
+        )
+        .map_err(|_| "Invoice not found".to_string())?;
+    let items = list_sale_items(conn, sale_id)?;
+    Ok(Sale {
+        id: row.0,
+        invoice_no: row.1,
+        created_at: row.2,
+        subtotal: row.3,
+        discount: row.4,
+        total: row.5,
+        payment_method: row.6,
+        cashier: row.7,
+        customer_name: row.8,
+        customer_phone: row.9,
+        voided_at: row.10,
+        void_reason: row.11,
+        voided_by: row.12,
+        items,
     })
 }
 
@@ -1605,7 +2198,8 @@ fn list_recent_sales(conn: &Connection) -> Result<Vec<Sale>, String> {
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT id, invoice_no, created_at, subtotal, discount, total, payment_method, cashier, customer_name, customer_phone
+            SELECT id, invoice_no, created_at, subtotal, discount, total, payment_method, cashier, customer_name, customer_phone,
+                   voided_at, void_reason, voided_by
             FROM sales
             ORDER BY created_at DESC
             LIMIT 1000
@@ -1625,6 +2219,9 @@ fn list_recent_sales(conn: &Connection) -> Result<Vec<Sale>, String> {
                 row.get::<_, String>(7)?,
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
             ))
         })
         .map_err(|err| err.to_string())?
@@ -1645,6 +2242,9 @@ fn list_recent_sales(conn: &Connection) -> Result<Vec<Sale>, String> {
                 cashier,
                 customer_name,
                 customer_phone,
+                voided_at,
+                void_reason,
+                voided_by,
             )| {
                 Ok(Sale {
                     items: list_sale_items(conn, &id)?,
@@ -1658,6 +2258,9 @@ fn list_recent_sales(conn: &Connection) -> Result<Vec<Sale>, String> {
                     cashier,
                     customer_name,
                     customer_phone,
+                    voided_at,
+                    void_reason,
+                    voided_by,
                 })
             },
         )
@@ -1820,9 +2423,26 @@ fn list_production_batches(conn: &Connection) -> Result<Vec<ProductionBatch>, St
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let db = AppDb::connect(app.handle()).expect("failed to initialize local database");
+            if let Err(err) = maybe_run_auto_backup(&db) {
+                eprintln!("Automatic backup skipped: {err}");
+            }
             app.manage(db);
+            let h = app.handle().clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(3));
+                if let Some(s) = h.try_state::<tauri::State<AppDb>>() {
+                    let _ = google_drive::upload_if_should(&*s, &h);
+                }
+                loop {
+                    thread::sleep(Duration::from_secs(6 * 3600));
+                    if let Some(s) = h.try_state::<tauri::State<AppDb>>() {
+                        let _ = google_drive::upload_if_should(&*s, &h);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1835,10 +2455,22 @@ pub fn run() {
             update_raw_material,
             delete_raw_material,
             create_sale,
+            void_sale,
             produce_batch,
             record_stock_in,
             record_waste,
-            record_expense
+            record_expense,
+            get_backup_paths,
+            create_backup_file,
+            list_backup_files,
+            export_backup_to_path,
+            restore_from_backup_path,
+            get_google_drive_status,
+            set_google_oauth_client,
+            set_google_drive_auto,
+            google_drive_connect,
+            google_drive_disconnect,
+            google_drive_backup_now
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

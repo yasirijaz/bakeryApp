@@ -1,0 +1,18 @@
+# Optional PostgreSQL for the multi-branch / cloud sync API.
+#   docker compose up -d
+# Then set DATABASE_URL=postgres://bakery:bakery@127.0.0.1:5432/bakery_cloud
+# and run: cd services/sync-api && cargo run
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bakery
+      POSTGRES_PASSWORD: bakery
+      POSTGRES_DB: bakery_cloud
+    ports:
+      - "5432:5432"
+    volumes:
+      - bakery_cloud_pgdata:/var/lib/postgresql/data
+
+volumes:
+  bakery_cloud_pgdata:

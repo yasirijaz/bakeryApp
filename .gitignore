@@ -1,4 +1,5 @@
 node_modules/
+services/sync-api/target/
 package-lock.json
 .env
 .env.*

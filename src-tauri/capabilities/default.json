@@ -3,5 +3,9 @@
   "identifier": "default",
   "description": "Default permissions for the bakery POS window",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "dialog:allow-save"
+  ]
 }

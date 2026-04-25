@@ -1,4 +1,4 @@
-export type UnitType = "unit" | "kg" | string;
+export type UnitType = "unit" | "g" | "kg" | "lb" | string;
 export type PaymentMethod = "Cash" | "Card" | "JazzCash" | "EasyPaisa";
 export type InventoryItemType = "product" | "raw_material";
 export type UserRole = "admin" | "manager" | "salesman";
@@ -70,6 +70,9 @@ export interface Sale {
   cashier: string;
   customer_name?: string | null;
   customer_phone?: string | null;
+  voided_at?: string | null;
+  void_reason?: string | null;
+  voided_by?: string | null;
   items: SaleLine[];
 }
 

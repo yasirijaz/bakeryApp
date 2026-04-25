@@ -5,8 +5,11 @@ import {
   CalendarDays,
   ChefHat,
   ClipboardList,
+  Cloud,
   CreditCard,
+  Database,
   FileText,
+  Inbox,
   LayoutDashboard,
   LogOut,
   Minus,
@@ -31,15 +34,30 @@ import {
   createSale,
   deleteProduct,
   deleteRawMaterial,
+  createBackupFile,
+  exportBackupToPath,
   getAppData,
+  getBackupPaths,
+  getGoogleDriveStatus,
+  listBackupFiles,
+  googleDriveBackupNow,
+  googleDriveConnect,
+  googleDriveDisconnect,
   login,
   produceBatch,
   recordExpense,
   recordStockIn,
   recordWaste,
+  restoreFromBackupPath,
+  setGoogleDriveAuto,
+  setGoogleOauthClient,
+  voidInvoice,
   updateProduct,
   updateRawMaterial
 } from "./api";
+import type { ActorInput, BackupListItem, GoogleDriveStatus } from "./api";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { printProductLabel } from "./printLabel";
 import type {
   AppData,
   CartItem,
@@ -53,6 +71,14 @@ import type {
   User,
   UserRole
 } from "./types";
+import {
+  cartQuantityDelta,
+  cartQuantityStep,
+  defaultCartQuantity,
+  minCartQuantity,
+  PRODUCT_UNIT_OPTIONS,
+  RAW_MATERIAL_UNIT_OPTIONS
+} from "./units";
 
 type ViewKey = "pos" | "products" | "inventory" | "production" | "reports" | "settings";
 type ReportRange = "today" | "week" | "month" | "custom";
@@ -120,6 +146,10 @@ function canCreateProduct(user: User) {
   return user.role === "admin";
 }
 
+function isInvoiceActive(sale: Sale) {
+  return !sale.voided_at;
+}
+
 function actorFor(user: User) {
   return {
     user_id: user.id,
@@ -134,6 +164,7 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<Notice>(null);
   const [activeInvoice, setActiveInvoice] = useState<Sale | null>(null);
+  const [reportInvoice, setReportInvoice] = useState<Sale | null>(null);
 
   async function refresh(showNotice = false) {
     if (!currentUser) return;
@@ -180,7 +211,10 @@ function App() {
   }, [data.products, data.raw_materials]);
 
   const todaysSales = useMemo(
-    () => data.recent_sales.filter((sale) => isToday(sale.created_at)).reduce((sum, sale) => sum + sale.total, 0),
+    () =>
+      data.recent_sales
+        .filter((sale) => isToday(sale.created_at) && isInvoiceActive(sale))
+        .reduce((sum, sale) => sum + sale.total, 0),
     [data.recent_sales]
   );
 
@@ -303,22 +337,6 @@ function App() {
                 products={data.products}
                 rawMaterials={data.raw_materials}
                 wasteEntries={data.waste_entries}
-                canCreateProduct={canCreateProduct(currentUser)}
-                onCreateProduct={async (input) => {
-                  await createProduct({ ...input, actor: actorFor(currentUser) });
-                  await refresh();
-                  setNotice({ kind: "success", message: "Product added" });
-                }}
-                onUpdateProduct={async (input) => {
-                  await updateProduct({ ...input, actor: actorFor(currentUser) });
-                  await refresh();
-                  setNotice({ kind: "success", message: "Product updated" });
-                }}
-                onDeleteProduct={async (id) => {
-                  await deleteProduct({ id, actor: actorFor(currentUser) });
-                  await refresh();
-                  setNotice({ kind: "success", message: "Product deleted" });
-                }}
                 onCreateRawMaterial={async (input) => {
                   await createRawMaterial({ ...input, actor: actorFor(currentUser) });
                   await refresh();
@@ -381,7 +399,9 @@ function App() {
             {view === "reports" && (
               <ReportsView
                 data={data}
+                currentUser={currentUser}
                 expensesToday={expensesToday}
+                onSelectInvoice={setReportInvoice}
                 onExpense={async (input) => {
                   const expense = await recordExpense({ ...input, actor: actorFor(currentUser) });
                   await refresh();
@@ -390,12 +410,29 @@ function App() {
                 }}
               />
             )}
-            {view === "settings" && <SettingsView />}
+            {view === "settings" && (
+              <SettingsView actor={actorFor(currentUser)} onNotice={setNotice} />
+            )}
           </>
         )}
       </main>
 
-      {activeInvoice && <InvoiceModal invoice={activeInvoice} onClose={() => setActiveInvoice(null)} />}
+      {(activeInvoice || reportInvoice) && (
+        <InvoiceModal
+          invoice={activeInvoice ?? reportInvoice!}
+          onClose={() => {
+            setActiveInvoice(null);
+            setReportInvoice(null);
+          }}
+          currentUser={currentUser}
+          onVoided={async () => {
+            setNotice({ kind: "success", message: "Invoice voided. Stock was returned." });
+            setActiveInvoice(null);
+            setReportInvoice(null);
+            await refresh();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -512,27 +549,37 @@ function PosView({
 
   function addToCart(product: Product) {
     setCart((current) => {
+      const u = product.unit_type;
       const existing = current.find((item) => item.product.id === product.id);
       if (existing) {
         return current.map((item) =>
-          item.product.id === product.id ? { ...item, quantity: roundQty(item.quantity + 1) } : item
+          item.product.id === product.id
+            ? {
+                ...item,
+                quantity: roundQty(item.quantity + cartQuantityDelta(u), u)
+              }
+            : item
         );
       }
-      return [...current, { product, quantity: product.unit_type === "kg" ? 0.5 : 1, discount: 0 }];
+      return [...current, { product, quantity: defaultCartQuantity(u), discount: 0 }];
     });
   }
 
   function updateCart(productId: string, patch: Partial<Pick<CartItem, "quantity" | "discount">>) {
     setCart((current) =>
-      current.map((item) =>
-        item.product.id === productId
-          ? {
-              ...item,
-              quantity: Math.max(0.001, patch.quantity ?? item.quantity),
-              discount: Math.max(0, patch.discount ?? item.discount)
-            }
-          : item
-      )
+      current.map((item) => {
+        if (item.product.id !== productId) return item;
+        const u = item.product.unit_type;
+        const nextQty =
+          patch.quantity !== undefined
+            ? Math.max(minCartQuantity(u), roundQty(patch.quantity, u))
+            : item.quantity;
+        return {
+          ...item,
+          quantity: nextQty,
+          discount: Math.max(0, patch.discount ?? item.discount)
+        };
+      })
     );
   }
 
@@ -632,23 +679,29 @@ function PosView({
                 <div className="qty-controls">
                   <button
                     className="icon-button small"
-                    onClick={() => updateCart(item.product.id, { quantity: roundQty(item.quantity - 1) })}
+                    onClick={() =>
+                      updateCart(item.product.id, {
+                        quantity: item.quantity - cartQuantityDelta(item.product.unit_type)
+                      })
+                    }
                     title="Decrease quantity"
                   >
                     <Minus size={14} />
                   </button>
                   <input
                     type="number"
-                    min="0.001"
-                    step={item.product.unit_type === "kg" ? "0.25" : "1"}
+                    min={minCartQuantity(item.product.unit_type)}
+                    step={cartQuantityStep(item.product.unit_type)}
                     value={item.quantity}
-                    onChange={(event) =>
-                      updateCart(item.product.id, { quantity: Number(event.target.value) || 0.001 })
-                    }
+                    onChange={(event) => updateCart(item.product.id, { quantity: Number(event.target.value) || 0 })}
                   />
                   <button
                     className="icon-button small"
-                    onClick={() => updateCart(item.product.id, { quantity: roundQty(item.quantity + 1) })}
+                    onClick={() =>
+                      updateCart(item.product.id, {
+                        quantity: item.quantity + cartQuantityDelta(item.product.unit_type)
+                      })
+                    }
                     title="Increase quantity"
                   >
                     <Plus size={14} />
@@ -728,10 +781,6 @@ function InventoryView({
   products,
   rawMaterials,
   wasteEntries,
-  canCreateProduct,
-  onCreateProduct,
-  onUpdateProduct,
-  onDeleteProduct,
   onCreateRawMaterial,
   onUpdateRawMaterial,
   onDeleteRawMaterial,
@@ -741,10 +790,6 @@ function InventoryView({
   products: Product[];
   rawMaterials: RawMaterial[];
   wasteEntries: AppData["waste_entries"];
-  canCreateProduct: boolean;
-  onCreateProduct: (input: ProductFormValues) => Promise<void>;
-  onUpdateProduct: (input: ProductFormValues & { id: string }) => Promise<void>;
-  onDeleteProduct: (id: string) => Promise<void>;
   onCreateRawMaterial: (input: RawMaterialFormValues) => Promise<void>;
   onUpdateRawMaterial: (input: RawMaterialFormValues & { id: string }) => Promise<void>;
   onDeleteRawMaterial: (id: string) => Promise<void>;
@@ -762,34 +807,41 @@ function InventoryView({
     reason: string;
   }) => Promise<void>;
 }) {
-  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editingMaterial, setEditingMaterial] = useState<RawMaterial | null>(null);
+  const [rawMaterialModalOpen, setRawMaterialModalOpen] = useState(false);
+  const [stockInModalOpen, setStockInModalOpen] = useState(false);
+  const [wasteModalOpen, setWasteModalOpen] = useState(false);
 
   return (
-    <section className="two-column">
+    <section className="inventory-layout">
       <div className="stack">
         <div className="table-panel">
           <div className="section-heading">
             <div>
-              <p className="eyebrow">Finished goods</p>
-              <h3>Products</h3>
-            </div>
-          </div>
-          <ProductActionTable
-            products={products}
-            canEdit={canCreateProduct}
-            onEdit={setEditingProduct}
-            onDelete={async (product) => {
-              if (window.confirm(`Delete ${product.name}? It will be hidden from POS and inventory lists.`)) {
-                await onDeleteProduct(product.id);
-              }
-            }}
-          />
-
-          <div className="section-heading with-gap">
-            <div>
               <p className="eyebrow">Ingredients</p>
               <h3>Raw materials</h3>
+            </div>
+            <div className="inventory-toolbar-actions">
+              <button
+                type="button"
+                className="secondary-action"
+                onClick={() => setRawMaterialModalOpen(true)}
+              >
+                <PackagePlus size={16} strokeWidth={2} />
+                New raw material
+              </button>
+              <button type="button" className="secondary-action" onClick={() => setStockInModalOpen(true)}>
+                <Inbox size={16} strokeWidth={2} />
+                Stock in
+              </button>
+              <button
+                type="button"
+                className="secondary-action danger-ghost"
+                onClick={() => setWasteModalOpen(true)}
+              >
+                <Trash2 size={16} strokeWidth={2} />
+                Record waste
+              </button>
             </div>
           </div>
           <RawMaterialActionTable
@@ -807,7 +859,7 @@ function InventoryView({
           <div className="section-heading">
             <div>
               <p className="eyebrow">Loss tracking</p>
-              <h3>Waste Records</h3>
+              <h3>Waste records</h3>
             </div>
             <Trash2 size={20} />
           </div>
@@ -815,39 +867,53 @@ function InventoryView({
         </div>
       </div>
 
-      <div className="stack">
-        {canCreateProduct ? (
-          <ProductForm onSubmit={onCreateProduct} />
-        ) : (
-          <div className="permission-note">
-            <strong>Product creation is admin-only.</strong>
-            <span>Managers can still post inventory, production, waste, and expenses.</span>
-          </div>
-        )}
-        <RawMaterialForm onSubmit={onCreateRawMaterial} />
-        <StockInForm products={products} rawMaterials={rawMaterials} onSubmit={onStockIn} />
-        <WasteForm products={products} rawMaterials={rawMaterials} onSubmit={onWaste} />
-      </div>
-
-      {editingProduct && (
-        <EditModal title="Edit Product" onClose={() => setEditingProduct(null)}>
-          <ProductForm
-            initialProduct={editingProduct}
-            submitLabel="Save Product"
-            onCancel={() => setEditingProduct(null)}
+      {rawMaterialModalOpen && (
+        <EditModal title="New raw material" onClose={() => setRawMaterialModalOpen(false)}>
+          <RawMaterialForm
+            hideFormHeader
+            onCancel={() => setRawMaterialModalOpen(false)}
             onSubmit={async (input) => {
-              await onUpdateProduct({ ...input, id: editingProduct.id });
-              setEditingProduct(null);
+              await onCreateRawMaterial(input);
+              setRawMaterialModalOpen(false);
+            }}
+          />
+        </EditModal>
+      )}
+
+      {stockInModalOpen && (
+        <EditModal title="Stock in" onClose={() => setStockInModalOpen(false)}>
+          <StockInForm
+            hideFormHeader
+            products={products}
+            rawMaterials={rawMaterials}
+            onSubmit={async (input) => {
+              await onStockIn(input);
+              setStockInModalOpen(false);
+            }}
+          />
+        </EditModal>
+      )}
+
+      {wasteModalOpen && (
+        <EditModal title="Record waste" onClose={() => setWasteModalOpen(false)}>
+          <WasteForm
+            hideFormHeader
+            products={products}
+            rawMaterials={rawMaterials}
+            onSubmit={async (input) => {
+              await onWaste(input);
+              setWasteModalOpen(false);
             }}
           />
         </EditModal>
       )}
 
       {editingMaterial && (
-        <EditModal title="Edit Raw Material" onClose={() => setEditingMaterial(null)}>
+        <EditModal title="Edit raw material" onClose={() => setEditingMaterial(null)}>
           <RawMaterialForm
             initialMaterial={editingMaterial}
-            submitLabel="Save Raw Material"
+            submitLabel="Save raw material"
+            hideFormHeader
             onCancel={() => setEditingMaterial(null)}
             onSubmit={async (input) => {
               await onUpdateRawMaterial({ ...input, id: editingMaterial.id });
@@ -944,8 +1010,11 @@ function ProductForm({
         <label>
           Unit
           <select value={unitType} onChange={(event) => setUnitType(event.target.value)}>
-            <option value="unit">Unit</option>
-            <option value="kg">Kg</option>
+            {PRODUCT_UNIT_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
           </select>
         </label>
       </div>
@@ -975,6 +1044,28 @@ function ProductForm({
       </label>
       {error && <div className="form-error">{error}</div>}
       <div className="form-actions">
+        {initialProduct && (
+          <button
+            type="button"
+            className="secondary-action"
+            onClick={() =>
+              printProductLabel({
+                ...initialProduct,
+                name: name.trim() || initialProduct.name,
+                category: category.trim() || initialProduct.category,
+                unit_type: unitType,
+                price,
+                cost,
+                stock,
+                low_stock: lowStock,
+                barcode: barcode.trim() || undefined
+              })
+            }
+          >
+            <Printer size={16} strokeWidth={2} />
+            Print label
+          </button>
+        )}
         {onCancel && (
           <button type="button" className="secondary-action" onClick={onCancel}>
             Cancel
@@ -1084,6 +1175,7 @@ function ProductActionTable({
             <th>Low level</th>
             <th>Cost</th>
             <th>Barcode</th>
+            <th className="col-label-print">Label</th>
             {canEdit && <th>Actions</th>}
           </tr>
         </thead>
@@ -1102,6 +1194,16 @@ function ProductActionTable({
               </td>
               <td>{money.format(product.cost)}</td>
               <td>{product.barcode || "-"}</td>
+              <td className="col-label-print">
+                <button
+                  type="button"
+                  className="icon-button small"
+                  onClick={() => printProductLabel(product)}
+                  title="Print 2×1 price label"
+                >
+                  <Printer size={14} />
+                </button>
+              </td>
               {canEdit && (
                 <td>
                   <ActionButtons onEdit={() => onEdit(product)} onDelete={() => onDelete(product)} />
@@ -1163,11 +1265,14 @@ function RawMaterialActionTable({
 function RawMaterialForm({
   initialMaterial,
   submitLabel = "Add Raw Material",
+  hideFormHeader,
   onCancel,
   onSubmit
 }: {
   initialMaterial?: RawMaterial;
   submitLabel?: string;
+  /** When true, omit the large in-form title (e.g. modal already has a title). */
+  hideFormHeader?: boolean;
   onCancel?: () => void;
   onSubmit: (input: RawMaterialFormValues) => Promise<void>;
 }) {
@@ -1214,13 +1319,15 @@ function RawMaterialForm({
 
   return (
     <form className="form-panel" onSubmit={submit}>
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Ingredients</p>
-          <h3>{initialMaterial ? "Edit Raw Material" : "New Raw Material"}</h3>
+      {!hideFormHeader && (
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Ingredients</p>
+            <h3>{initialMaterial ? "Edit Raw Material" : "New Raw Material"}</h3>
+          </div>
+          <PackagePlus size={20} />
         </div>
-        <PackagePlus size={20} />
-      </div>
+      )}
       <label>
         Name
         <input value={name} onChange={(event) => setName(event.target.value)} placeholder="e.g. Strawberry puree" />
@@ -1229,10 +1336,11 @@ function RawMaterialForm({
         <label>
           Unit
           <select value={unit} onChange={(event) => setUnit(event.target.value)}>
-            <option value="kg">Kg</option>
-            <option value="g">Gram</option>
-            <option value="unit">Unit</option>
-            <option value="liter">Liter</option>
+            {RAW_MATERIAL_UNIT_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>
+                {o.label}
+              </option>
+            ))}
           </select>
         </label>
         <label>
@@ -1316,10 +1424,12 @@ function ActionButtons({ onEdit, onDelete }: { onEdit: () => void; onDelete: () 
 function StockInForm({
   products,
   rawMaterials,
+  hideFormHeader,
   onSubmit
 }: {
   products: Product[];
   rawMaterials: RawMaterial[];
+  hideFormHeader?: boolean;
   onSubmit: (input: {
     item_type: InventoryItemType;
     item_id: string;
@@ -1361,13 +1471,15 @@ function StockInForm({
 
   return (
     <form className="form-panel" onSubmit={submit}>
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Purchase or adjustment</p>
-          <h3>Stock In</h3>
+      {!hideFormHeader && (
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Purchase or adjustment</p>
+            <h3>Stock In</h3>
+          </div>
+          <PackagePlus size={20} />
         </div>
-        <PackagePlus size={20} />
-      </div>
+      )}
 
       <SegmentedControl
         value={itemType}
@@ -1416,10 +1528,12 @@ function StockInForm({
 function WasteForm({
   products,
   rawMaterials,
+  hideFormHeader,
   onSubmit
 }: {
   products: Product[];
   rawMaterials: RawMaterial[];
+  hideFormHeader?: boolean;
   onSubmit: (input: {
     item_type: InventoryItemType;
     item_id: string;
@@ -1452,13 +1566,15 @@ function WasteForm({
 
   return (
     <form className="form-panel warning-panel" onSubmit={submit}>
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Loss tracking</p>
-          <h3>Waste Entry</h3>
+      {!hideFormHeader && (
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Loss tracking</p>
+            <h3>Waste Entry</h3>
+          </div>
+          <Trash2 size={20} />
         </div>
-        <Trash2 size={20} />
-      </div>
+      )}
 
       <SegmentedControl
         value={itemType}
@@ -1641,11 +1757,15 @@ function ProductionView({
 
 function ReportsView({
   data,
+  currentUser,
   expensesToday,
+  onSelectInvoice,
   onExpense
 }: {
   data: AppData;
+  currentUser: User;
   expensesToday: number;
+  onSelectInvoice: (sale: Sale) => void;
   onExpense: (input: { category: string; amount: number; note?: string }) => Promise<Expense>;
 }) {
   const [reportRange, setReportRange] = useState<ReportRange>("today");
@@ -1660,9 +1780,13 @@ function ReportsView({
     () => data.recent_sales.filter((sale) => isWithinDateRange(sale.created_at, activeBounds.start, activeBounds.end)),
     [activeBounds.end, activeBounds.start, data.recent_sales]
   );
+  const filteredActiveSales = useMemo(
+    () => filteredSales.filter((sale) => isInvoiceActive(sale)),
+    [filteredSales]
+  );
   const bestSellers = useMemo(() => {
     const map = new Map<string, { name: string; qty: number; total: number }>();
-    filteredSales.forEach((sale) => {
+    filteredActiveSales.forEach((sale) => {
       sale.items.forEach((item) => {
         const current = map.get(item.product_id) ?? { name: item.product_name, qty: 0, total: 0 };
         current.qty += item.quantity;
@@ -1674,17 +1798,18 @@ function ReportsView({
       .map(([id, item]) => ({ id, ...item }))
       .sort((a, b) => b.total - a.total)
       .slice(0, 5);
-  }, [filteredSales]);
+  }, [filteredActiveSales]);
 
   const todaySales = sumSalesInRange(data.recent_sales, todayBounds.start, todayBounds.end);
   const weekSales = sumSalesInRange(data.recent_sales, weekBounds.start, weekBounds.end);
   const monthSales = sumSalesInRange(data.recent_sales, monthBounds.start, monthBounds.end);
-  const filteredSalesTotal = filteredSales.reduce((sum, sale) => sum + sale.total, 0);
-  const filteredDiscounts = filteredSales.reduce((sum, sale) => sum + sale.discount, 0);
-  const filteredItems = filteredSales.reduce(
+  const filteredSalesTotal = filteredActiveSales.reduce((sum, sale) => sum + sale.total, 0);
+  const filteredDiscounts = filteredActiveSales.reduce((sum, sale) => sum + sale.discount, 0);
+  const filteredItems = filteredActiveSales.reduce(
     (sum, sale) => sum + sale.items.reduce((lineSum, item) => lineSum + item.quantity, 0),
     0
   );
+  const canOpenInvoice = canManage(currentUser) || currentUser.role === "salesman";
   const inventoryValue =
     data.products.reduce((sum, item) => sum + item.cost * item.stock, 0) +
     data.raw_materials.reduce((sum, item) => sum + item.cost_per_unit * item.stock, 0);
@@ -1740,12 +1865,14 @@ function ReportsView({
         </div>
         <div className="report-metrics compact">
           <MetricBlock label="Filtered sales" value={money.format(filteredSalesTotal)} />
-          <MetricBlock label="Invoices" value={String(filteredSales.length)} />
+          <MetricBlock label="Active invoices" value={String(filteredActiveSales.length)} />
           <MetricBlock label="Items sold" value={number.format(filteredItems)} />
           <MetricBlock label="Discounts" value={money.format(filteredDiscounts)} />
           <MetricBlock
             label="Average invoice"
-            value={money.format(filteredSales.length ? filteredSalesTotal / filteredSales.length : 0)}
+            value={money.format(
+              filteredActiveSales.length ? filteredSalesTotal / filteredActiveSales.length : 0
+            )}
           />
           <MetricBlock label="Inventory value" value={money.format(inventoryValue)} />
         </div>
@@ -1769,10 +1896,18 @@ function ReportsView({
             <SimpleRows
               rows={filteredSales.map((sale) => ({
                 id: sale.id,
-                title: sale.invoice_no,
+                title: (sale.voided_at ? "VOID — " : "") + sale.invoice_no,
                 meta: `${sale.payment_method} - ${formatDate(sale.created_at)}`,
                 value: money.format(sale.total)
               }))}
+              onSelectRow={
+                canOpenInvoice
+                  ? (id) => {
+                      const s = data.recent_sales.find((r) => r.id === id);
+                      if (s) onSelectInvoice(s);
+                    }
+                  : undefined
+              }
             />
           </div>
 
@@ -1888,9 +2023,381 @@ function ExpenseForm({ onSubmit }: { onSubmit: (input: { category: string; amoun
   );
 }
 
-function SettingsView() {
+function SettingsView({
+  actor,
+  onNotice
+}: {
+  actor: ActorInput;
+  onNotice: (n: Notice) => void;
+}) {
+  const [paths, setPaths] = useState<{ database_path: string; backups_folder: string } | null>(null);
+  const [backups, setBackups] = useState<BackupListItem[]>([]);
+  const [gDrive, setGDrive] = useState<GoogleDriveStatus | null>(null);
+  const [clientId, setClientId] = useState("");
+  const [clientSecret, setClientSecret] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  async function load() {
+    setLoading(true);
+    try {
+      const [p, list, gd] = await Promise.all([
+        getBackupPaths({ actor }),
+        listBackupFiles({ actor }),
+        getGoogleDriveStatus({ actor })
+      ]);
+      setPaths(p);
+      setBackups(list);
+      setGDrive(gd);
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    load();
+  }, [actor.user_id, actor.role]);
+
+  async function onBackupNow() {
+    setBusy("backup");
+    try {
+      const r = await createBackupFile({ actor });
+      onNotice({ kind: "success", message: `Backup saved: ${r.filename} (${formatFileSize(r.bytes)})` });
+      await load();
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onExport() {
+    const defaultPath = `bakery-pos-backup-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.sqlite`;
+    const dest = await save({
+      title: "Export database backup",
+      defaultPath,
+      filters: [{ name: "SQLite database", extensions: ["sqlite", "db"] }]
+    });
+    if (dest == null) return;
+    setBusy("export");
+    try {
+      const r = await exportBackupToPath({ actor, dest_path: dest });
+      onNotice({ kind: "success", message: `Exported to ${r.filename} (${formatFileSize(r.bytes)})` });
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onRestoreFromFile() {
+    const picked = await open({
+      title: "Choose a Bakery POS .sqlite backup",
+      filters: [{ name: "SQLite", extensions: ["sqlite", "db"] }],
+      multiple: false
+    });
+    const file = Array.isArray(picked) ? picked[0] : picked;
+    if (file == null) return;
+    if (
+      !window.confirm(
+        "Restore will replace the live database on this device with the selected file. A backup in the app backups folder is recommended first. Users may need to sign in again. Continue?"
+      )
+    ) {
+      return;
+    }
+    setBusy("restore");
+    try {
+      await restoreFromBackupPath({ actor, source_path: file });
+      onNotice({ kind: "success", message: "Database restored. Reloading…" });
+      window.setTimeout(() => window.location.reload(), 500);
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onRestoreListItem(path: string, filename: string) {
+    if (
+      !window.confirm(
+        `Replace the live database with this backup?\n\n${filename}\n\nA manual backup of the current state is recommended first. Continue?`
+      )
+    ) {
+      return;
+    }
+    setBusy("restore");
+    try {
+      await restoreFromBackupPath({ actor, source_path: path });
+      onNotice({ kind: "success", message: "Database restored. Reloading…" });
+      window.setTimeout(() => window.location.reload(), 500);
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onSaveGoogleCreds() {
+    setBusy("gdcreds");
+    try {
+      await setGoogleOauthClient({ actor, client_id: clientId, client_secret: clientSecret });
+      onNotice({ kind: "success", message: "Google OAuth credentials stored on this device." });
+      setClientSecret("");
+      await load();
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onGoogleConnect() {
+    setBusy("gdconnect");
+    try {
+      const msg = await googleDriveConnect({ actor });
+      onNotice({ kind: "success", message: msg });
+      await load();
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onGoogleBackupNow() {
+    setBusy("gdbackup");
+    try {
+      const name = await googleDriveBackupNow({ actor });
+      onNotice({ kind: "success", message: `Uploaded to Google Drive: ${name}` });
+      await load();
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function onGoogleDisconnect() {
+    if (!window.confirm("Disconnect Google and stop cloud backups? Local backups are unchanged.")) return;
+    setBusy("gddisc");
+    try {
+      await googleDriveDisconnect({ actor });
+      onNotice({ kind: "success", message: "Google account disconnected for this app." });
+      await load();
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <section className="settings-layout">
+      <div className="table-panel">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Data safety</p>
+            <h3>Backups and restore</h3>
+          </div>
+          <Database size={22} />
+        </div>
+        <p className="backup-lede">
+          The app keeps a rolling store of <strong>SQLite</strong> files under the backups folder. On each launch, a new
+          automatic backup is created if the last one is older than <strong>24 hours</strong> (keeps up to{" "}
+          <strong>20</strong> files). Admin only.
+        </p>
+        {loading ? (
+          <p className="muted">Loading paths…</p>
+        ) : paths ? (
+          <div className="backup-paths">
+            <div>
+              <span className="eyebrow">Active database</span>
+              <code className="path-line">{paths.database_path}</code>
+            </div>
+            <div>
+              <span className="eyebrow">Local backups folder</span>
+              <code className="path-line">{paths.backups_folder}</code>
+            </div>
+          </div>
+        ) : null}
+        <div className="backup-actions">
+          <button type="button" className="primary-action" disabled={!!busy} onClick={onBackupNow}>
+            {busy === "backup" ? "Working…" : "Backup now"}
+          </button>
+          <button type="button" className="secondary-action" disabled={!!busy} onClick={onExport}>
+            {busy === "export" ? "Exporting…" : "Export to file…"}
+          </button>
+          <button
+            type="button"
+            className="secondary-action danger-ghost"
+            disabled={!!busy}
+            onClick={onRestoreFromFile}
+          >
+            {busy === "restore" ? "Restoring…" : "Restore from file…"}
+          </button>
+        </div>
+        <div className="section-heading with-gap">
+          <div>
+            <p className="eyebrow">On this device</p>
+            <h4>Recent backup files</h4>
+          </div>
+          <button type="button" className="icon-button" title="Refresh list" onClick={load} disabled={loading || !!busy}>
+            <RefreshCw size={16} className={loading ? "spin" : ""} />
+          </button>
+        </div>
+        {backups.length === 0 && !loading ? (
+          <p className="muted">No files in the backups folder yet. Use Backup now to create one.</p>
+        ) : (
+          <div className="data-table backup-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Size</th>
+                  <th>Modified (UTC)</th>
+                  <th>Restore</th>
+                </tr>
+              </thead>
+              <tbody>
+                {backups.map((b) => (
+                  <tr key={b.path}>
+                    <td>
+                      <code className="filename-cell">{b.filename}</code>
+                    </td>
+                    <td>{formatFileSize(b.bytes)}</td>
+                    <td>{new Date(b.modified).toLocaleString()}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="secondary-action small"
+                        disabled={!!busy}
+                        onClick={() => onRestoreListItem(b.path, b.filename)}
+                      >
+                        Use this
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="table-panel">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Cloud</p>
+            <h3>Google Drive backup</h3>
+          </div>
+          <Cloud size={22} />
+        </div>
+        <p className="backup-lede">
+          Add a <strong>Desktop</strong> OAuth client in Google Cloud, enable the <strong>Google Drive API</strong>, and
+          set the redirect URI to <code className="path-line">http://127.0.0.1:53421/</code>. The app uses the{" "}
+          <code>drive.file</code> scope (files the app creates). Backups go to a folder named{" "}
+          <strong>Bakery POS Backups</strong>. Optional: set <code>BAKERY_GOOGLE_OAUTH_CLIENT_ID</code> and{" "}
+          <code>BAKERY_GOOGLE_OAUTH_CLIENT_SECRET</code> in the environment to avoid storing them in the database.
+        </p>
+        {gDrive == null && !loading ? (
+          <p className="muted">Could not load Google Drive status.</p>
+        ) : (
+          <>
+            <div className="backup-paths">
+              <div>
+                <span className="eyebrow">Connection</span>
+                <p className="muted" style={{ margin: "0.25rem 0 0" }}>
+                  {gDrive?.connected ? "Connected (refresh token saved)" : "Not connected"}
+                </p>
+                {gDrive?.last_backup ? (
+                  <p className="muted" style={{ margin: "0.25rem 0 0" }}>
+                    Last upload: {new Date(gDrive.last_backup).toLocaleString()}
+                  </p>
+                ) : null}
+                {gDrive?.has_client_in_env ? (
+                  <p className="muted" style={{ margin: "0.35rem 0 0" }}>
+                    Using OAuth client from environment (not the fields below).
+                  </p>
+                ) : gDrive?.has_client_in_db ? (
+                  <p className="muted" style={{ margin: "0.35rem 0 0" }}>
+                    Client ID/secret are saved locally (secret field stays empty until you re-enter it).
+                  </p>
+                ) : null}
+              </div>
+            </div>
+            <div className="settings-grid" style={{ marginTop: "0.75rem" }}>
+              <label>
+                Google OAuth client ID
+                <input
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  disabled={gDrive?.has_client_in_env || busy !== null}
+                  placeholder="e.g. xxx.apps.googleusercontent.com"
+                />
+              </label>
+              <label>
+                Google OAuth client secret
+                <input
+                  type="password"
+                  value={clientSecret}
+                  onChange={(e) => setClientSecret(e.target.value)}
+                  autoComplete="off"
+                  disabled={gDrive?.has_client_in_env || busy !== null}
+                  placeholder="Leave blank to keep existing"
+                />
+              </label>
+            </div>
+            <div className="backup-actions" style={{ marginTop: "0.5rem" }}>
+              <button
+                type="button"
+                className="secondary-action"
+                disabled={!!busy || gDrive?.has_client_in_env}
+                onClick={onSaveGoogleCreds}
+              >
+                {busy === "gdcreds" ? "Saving…" : "Save OAuth credentials"}
+              </button>
+              <button
+                type="button"
+                className="primary-action"
+                disabled={!!busy}
+                onClick={onGoogleConnect}
+              >
+                {busy === "gdconnect" ? "Complete sign-in in browser…" : "Connect Google account"}
+              </button>
+              <button type="button" className="secondary-action" disabled={!!busy} onClick={onGoogleBackupNow}>
+                {busy === "gdbackup" ? "Uploading…" : "Back up to Drive now"}
+              </button>
+              <button
+                type="button"
+                className="secondary-action danger-ghost"
+                disabled={!gDrive?.connected || !!busy}
+                onClick={onGoogleDisconnect}
+              >
+                {busy === "gddisc" ? "…" : "Disconnect Google"}
+              </button>
+            </div>
+            <label className="compact-input" style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.75rem" }}>
+              <input
+                type="checkbox"
+                checked={gDrive?.auto_backup ?? false}
+                disabled={!gDrive?.connected || !!busy}
+                onChange={async (e) => {
+                  try {
+                    await setGoogleDriveAuto({ actor, enabled: e.target.checked });
+                    await load();
+                  } catch (err) {
+                    onNotice({ kind: "error", message: getErrorMessage(err) });
+                  }
+                }}
+              />
+              <span>Auto backup to Google Drive (after sign-in, at most every 6 hours, when the app is open)</span>
+            </label>
+          </>
+        )}
+      </div>
+
       <div className="table-panel">
         <div className="section-heading">
           <div>
@@ -1926,10 +2433,6 @@ function SettingsView() {
               <option value="a4">A4</option>
             </select>
           </label>
-          <label>
-            Backup location
-            <input defaultValue="Local app data folder" />
-          </label>
         </div>
       </div>
 
@@ -1942,9 +2445,6 @@ function SettingsView() {
         </div>
         <div className="roadmap">
           <span>Custom cake orders with advance tracking</span>
-          <span>User roles and invoice delete permissions</span>
-          <span>Barcode label printing</span>
-          <span>Automatic backups and restore</span>
           <span>Cloud sync and multi-branch reporting</span>
         </div>
       </div>
@@ -1952,19 +2452,84 @@ function SettingsView() {
   );
 }
 
-function InvoiceModal({ invoice, onClose }: { invoice: Sale; onClose: () => void }) {
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function InvoiceModal({
+  invoice,
+  onClose,
+  currentUser,
+  onVoided
+}: {
+  invoice: Sale;
+  onClose: () => void;
+  currentUser: User | null;
+  onVoided: () => Promise<void>;
+}) {
+  const [voidOpen, setVoidOpen] = useState(false);
+  const [voidReason, setVoidReason] = useState("");
+  const [voidBusy, setVoidBusy] = useState(false);
+  const canVoid = Boolean(currentUser && canManage(currentUser) && isInvoiceActive(invoice));
+
+  async function submitVoid() {
+    if (!currentUser) return;
+    setVoidBusy(true);
+    try {
+      await voidInvoice({
+        actor: { user_id: currentUser.id, role: currentUser.role },
+        sale_id: invoice.id,
+        reason: voidReason.trim() || undefined
+      });
+      setVoidOpen(false);
+      setVoidReason("");
+      await onVoided();
+    } catch (error) {
+      window.alert(getErrorMessage(error));
+    } finally {
+      setVoidBusy(false);
+    }
+  }
+
   return (
     <div className="modal-backdrop">
       <div className="invoice-modal">
         <div className="modal-actions no-print">
-          <button className="secondary-action" onClick={onClose}>
+          <button type="button" className="secondary-action" onClick={onClose}>
             Close
           </button>
-          <button className="primary-action" onClick={() => window.print()}>
+          {canVoid && (
+            <button
+              type="button"
+              className="secondary-action danger-ghost"
+              onClick={() => (voidOpen ? setVoidOpen(false) : setVoidOpen(true))}
+            >
+              {voidOpen ? "Cancel void" : "Void invoice"}
+            </button>
+          )}
+          <button type="button" className="primary-action" onClick={() => window.print()}>
             <Printer size={18} />
             Print Invoice
           </button>
         </div>
+        {canVoid && voidOpen && (
+          <div className="void-invoice-panel no-print">
+            <label>
+              Reason (optional, stored on the voided record)
+              <textarea
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value)}
+                rows={2}
+                placeholder="e.g. Customer return, pricing error"
+              />
+            </label>
+            <button type="button" className="primary-action" disabled={voidBusy} onClick={submitVoid}>
+              {voidBusy ? "Voiding…" : "Confirm void"}
+            </button>
+          </div>
+        )}
         <InvoiceDocument invoice={invoice} />
       </div>
     </div>
@@ -1998,6 +2563,16 @@ function EditModal({
 function InvoiceDocument({ invoice }: { invoice: Sale }) {
   return (
     <article className="invoice-document">
+      {invoice.voided_at && (
+        <div className="void-banner">
+          <strong>VOID</strong>
+          <span>
+            {invoice.voided_by ? ` by ${invoice.voided_by}` : ""}
+            {invoice.voided_at ? ` · ${formatDate(invoice.voided_at)}` : ""}
+            {invoice.void_reason ? ` · ${invoice.void_reason}` : ""}
+          </span>
+        </div>
+      )}
       <header>
         <div className="invoice-logo">BP</div>
         <div>
@@ -2093,20 +2668,40 @@ function MetricBlock({ label, value }: { label: string; value: string }) {
   );
 }
 
-function SimpleRows({ rows }: { rows: Array<{ id: string; title: string; meta: string; value: string }> }) {
+function SimpleRows({
+  rows,
+  onSelectRow
+}: {
+  rows: Array<{ id: string; title: string; meta: string; value: string }>;
+  onSelectRow?: (id: string) => void;
+}) {
   if (rows.length === 0) return <div className="empty-state">No records yet.</div>;
 
   return (
     <div className="simple-rows">
-      {rows.map((row) => (
-        <div className="simple-row" key={row.id}>
-          <div>
-            <strong>{row.title}</strong>
-            <span>{row.meta}</span>
+      {rows.map((row) => {
+        const body = (
+          <>
+            <div>
+              <strong>{row.title}</strong>
+              <span>{row.meta}</span>
+            </div>
+            <b>{row.value}</b>
+          </>
+        );
+        if (onSelectRow) {
+          return (
+            <button type="button" className="simple-row simple-row-click" key={row.id} onClick={() => onSelectRow(row.id)}>
+              {body}
+            </button>
+          );
+        }
+        return (
+          <div className="simple-row" key={row.id}>
+            {body}
           </div>
-          <b>{row.value}</b>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }
@@ -2180,11 +2775,14 @@ function isWithinDateRange(value: string, start: Date, end: Date) {
 
 function sumSalesInRange(sales: Sale[], start: Date, end: Date) {
   return sales
-    .filter((sale) => isWithinDateRange(sale.created_at, start, end))
+    .filter((sale) => isInvoiceActive(sale) && isWithinDateRange(sale.created_at, start, end))
     .reduce((sum, sale) => sum + sale.total, 0);
 }
 
-function roundQty(value: number) {
+function roundQty(value: number, unitType: string) {
+  if (unitType === "g") {
+    return Math.max(1, Math.round(value));
+  }
   return Math.max(0.001, Math.round(value * 1000) / 1000);
 }
 
