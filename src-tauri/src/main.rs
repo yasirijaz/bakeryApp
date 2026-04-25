@@ -1,3 +1,6 @@
+// No separate console host on Windows in release (avoids an extra “CMD” window tied to the GUI).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod google_drive;
 
 use parking_lot::Mutex;
