@@ -1,6 +1,7 @@
 export type UnitType = "unit" | "g" | "kg" | "lb" | string;
 export type PaymentMethod = "Cash" | "Card" | "JazzCash" | "EasyPaisa";
-export type InventoryItemType = "product" | "raw_material";
+/** Stock movements / waste may reference a finished good by variant id. */
+export type InventoryItemType = "product" | "product_variant" | "raw_material";
 export type UserRole = "admin" | "manager" | "salesman";
 
 export interface User {
@@ -11,17 +12,30 @@ export interface User {
   active: boolean;
 }
 
-export interface Product {
+export interface ProductVariant {
   id: string;
-  name: string;
-  category: string;
-  unit_type: UnitType;
+  product_id: string;
+  /** Amount for this option in the product's `unit_type` (for `unit`, grams per piece). */
+  weight: number | null;
   price: number;
   cost: number;
   stock: number;
   low_stock: number;
   barcode?: string | null;
+  sort_order: number;
   active: boolean;
+}
+
+export interface Product {
+  id: string;
+  name: string;
+  category: string;
+  unit_type: UnitType;
+  /** Absolute file path; display via convertFileSrc in the Tauri webview. */
+  image_path?: string | null;
+  active: boolean;
+  /** Weight/price options (e.g. 0.5 lb, 1 lb, 2 lb for one cake). */
+  variants: ProductVariant[];
 }
 
 export interface RawMaterial {
@@ -52,6 +66,7 @@ export interface Recipe {
 
 export interface SaleLine {
   product_id: string;
+  product_variant_id?: string | null;
   product_name: string;
   quantity: number;
   unit_price: number;
@@ -78,7 +93,7 @@ export interface Sale {
 
 export interface InventoryMovement {
   id: string;
-  item_type: InventoryItemType;
+  item_type: string;
   item_id: string;
   item_name: string;
   direction: "in" | "out";
@@ -130,6 +145,7 @@ export interface AppData {
 
 export interface CartItem {
   product: Product;
+  variant: ProductVariant;
   quantity: number;
   discount: number;
 }

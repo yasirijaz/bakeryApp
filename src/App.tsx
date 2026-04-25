@@ -1,14 +1,16 @@
 import {
   AlertTriangle,
   Banknote,
+  BarChart2,
   Boxes,
-  CalendarDays,
+  Calendar,
   ChefHat,
   ClipboardList,
   Cloud,
   CreditCard,
   Database,
   FileText,
+  Image as ImageIcon,
   Inbox,
   LayoutDashboard,
   LogOut,
@@ -23,15 +25,22 @@ import {
   Search,
   Settings,
   ShoppingCart,
+  UserCircle,
   Trash2,
   WalletCards,
   X
 } from "lucide-react";
-import { FormEvent, ReactNode, useEffect, useMemo, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { check } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { FormEvent, type ElementType, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
+  clearProductImage,
   createProduct,
   createRawMaterial,
   createSale,
+  createStaff,
   deleteProduct,
   deleteRawMaterial,
   createBackupFile,
@@ -51,11 +60,15 @@ import {
   restoreFromBackupPath,
   setGoogleDriveAuto,
   setGoogleOauthClient,
+  setProductImage,
   voidInvoice,
+  changeOwnPassword,
+  deactivateUser,
   updateProduct,
-  updateRawMaterial
+  updateRawMaterial,
+  updateUser
 } from "./api";
-import type { ActorInput, BackupListItem, GoogleDriveStatus } from "./api";
+import type { ActorInput, BackupListItem, GoogleDriveStatus, ProductVariantInput } from "./api";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { printProductLabel } from "./printLabel";
 import type {
@@ -65,6 +78,7 @@ import type {
   InventoryItemType,
   PaymentMethod,
   Product,
+  ProductVariant,
   RawMaterial,
   Recipe,
   Sale,
@@ -72,27 +86,78 @@ import type {
   UserRole
 } from "./types";
 import {
+  activeVariants,
   cartQuantityDelta,
   cartQuantityStep,
+  countLowStockVariants,
   defaultCartQuantity,
+  flatProductVariantOptions,
+  formatLineVariantWeightTotal,
+  formatVariantWeightCaption,
+  groupPosCatalogRows,
+  lineLabelForVariant,
   minCartQuantity,
   PRODUCT_UNIT_OPTIONS,
-  RAW_MATERIAL_UNIT_OPTIONS
+  RAW_MATERIAL_UNIT_OPTIONS,
+  sumProductInventoryValue
 } from "./units";
 
-type ViewKey = "pos" | "products" | "inventory" | "production" | "reports" | "settings";
-type ReportRange = "today" | "week" | "month" | "custom";
+type ViewKey = "pos" | "products" | "inventory" | "production" | "reports" | "settings" | "profile";
+/** Preset or custom; custom uses customStart/customEnd in parent. */
+type DateRangeMode = "today" | "yesterday" | "week" | "month" | "custom";
+type DateRangePreset = Exclude<DateRangeMode, "custom">;
+type ReportTab = "overview" | "sales" | "movement" | "performance" | "cashflow" | "losses";
 type Notice = { kind: "success" | "error"; message: string } | null;
-type ProductFormValues = {
-  name: string;
-  category: string;
-  unit_type: string;
+type ProductVariantFormRow = {
+  id?: string;
+  /** String for controlled inputs; empty = no weight label for this option. */
+  weight: string;
   price: number;
   cost: number;
   stock: number;
   low_stock: number;
-  barcode?: string;
+  barcode: string;
 };
+
+type ProductFormValues = {
+  name: string;
+  category: string;
+  unit_type: string;
+  variants: ProductVariantInput[];
+  /** Local file path from the file dialog; applied after create. */
+  pendingImagePath?: string | null;
+};
+
+function defaultVariantRow(): ProductVariantFormRow {
+  return { weight: "", price: 0, cost: 0, stock: 0, low_stock: 0, barcode: "" };
+}
+
+function mapInitialVariants(p?: Product): ProductVariantFormRow[] {
+  if (!p?.variants?.length) {
+    return [defaultVariantRow()];
+  }
+  return p.variants.map((v) => ({
+    id: v.id,
+    weight: v.weight != null && v.weight > 0 ? String(v.weight) : "",
+    price: v.price,
+    cost: v.cost,
+    stock: v.stock,
+    low_stock: v.low_stock,
+    barcode: v.barcode ?? ""
+  }));
+}
+
+function parseVariantWeightInput(s: string): number | null {
+  const t = s.trim();
+  if (t === "") {
+    return null;
+  }
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0) {
+    return Number.NaN;
+  }
+  return n > 0 ? n : null;
+}
 type RawMaterialFormValues = {
   name: string;
   unit: string;
@@ -117,6 +182,7 @@ const navItems: Array<{ key: ViewKey; label: string; icon: typeof ShoppingCart }
   { key: "inventory", label: "Inventory", icon: Boxes },
   { key: "production", label: "Production", icon: ChefHat },
   { key: "reports", label: "Reports", icon: LayoutDashboard },
+  { key: "profile", label: "Profile", icon: UserCircle },
   { key: "settings", label: "Settings", icon: Settings }
 ];
 
@@ -157,6 +223,34 @@ function actorFor(user: User) {
   };
 }
 
+/** Ensures Tauri can load the path via the asset protocol (plain paths, or `file://` from some pickers). */
+function filePathForAsset(path: string): string {
+  const t = path.trim();
+  if (!/^file:/i.test(t)) {
+    return t;
+  }
+  try {
+    const u = new URL(t);
+    if (u.protocol !== "file:") {
+      return t;
+    }
+    let p = decodeURIComponent(u.pathname);
+    if (/^\/[A-Za-z]:\//.test(p)) {
+      p = p.slice(1).replace(/\//g, "\\");
+    }
+    return p;
+  } catch {
+    return t;
+  }
+}
+
+function productImageSrc(path: string | null | undefined): string | null {
+  if (path == null || !String(path).trim()) {
+    return null;
+  }
+  return convertFileSrc(filePathForAsset(String(path)));
+}
+
 function App() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [view, setView] = useState<ViewKey>("pos");
@@ -193,6 +287,7 @@ function App() {
     return navItems.filter((item) => {
       if (item.key === "pos") return true;
       if (item.key === "products") return currentUser.role === "admin";
+      if (item.key === "profile") return true;
       if (item.key === "settings") return currentUser.role === "admin";
       return canManage(currentUser);
     });
@@ -205,9 +300,7 @@ function App() {
   }, [availableNavItems, currentUser, view]);
 
   const lowStockCount = useMemo(() => {
-    const products = data.products.filter((item) => item.stock <= item.low_stock).length;
-    const materials = data.raw_materials.filter((item) => item.stock <= item.low_stock).length;
-    return products + materials;
+    return countLowStockVariants(data.products) + data.raw_materials.filter((item) => item.stock <= item.low_stock).length;
   }, [data.products, data.raw_materials]);
 
   const todaysSales = useMemo(
@@ -368,7 +461,15 @@ function App() {
               <ProductManagementView
                 products={data.products}
                 onCreateProduct={async (input) => {
-                  await createProduct({ ...input, actor: actorFor(currentUser) });
+                  const { pendingImagePath, ...fields } = input;
+                  const created = await createProduct({ ...fields, actor: actorFor(currentUser) });
+                  if (pendingImagePath?.trim()) {
+                    await setProductImage({
+                      actor: actorFor(currentUser),
+                      product_id: created.id,
+                      source_path: pendingImagePath
+                    });
+                  }
                   await refresh();
                   setNotice({ kind: "success", message: "Product added" });
                 }}
@@ -376,6 +477,18 @@ function App() {
                   await updateProduct({ ...input, actor: actorFor(currentUser) });
                   await refresh();
                   setNotice({ kind: "success", message: "Product updated" });
+                }}
+                onSetProductImage={async (productId, sourcePath) => {
+                  await setProductImage({
+                    actor: actorFor(currentUser),
+                    product_id: productId,
+                    source_path: sourcePath
+                  });
+                  await refresh();
+                }}
+                onClearProductImage={async (productId) => {
+                  await clearProductImage({ actor: actorFor(currentUser), id: productId });
+                  await refresh();
                 }}
                 onDeleteProduct={async (id) => {
                   await deleteProduct({ id, actor: actorFor(currentUser) });
@@ -410,6 +523,14 @@ function App() {
                 }}
               />
             )}
+            {view === "profile" && currentUser && (
+              <ProfileView
+                currentUser={currentUser}
+                users={data.users}
+                onRefresh={refresh}
+                onNotice={setNotice}
+              />
+            )}
             {view === "settings" && (
               <SettingsView actor={actorFor(currentUser)} onNotice={setNotice} />
             )}
@@ -438,8 +559,8 @@ function App() {
 }
 
 function LoginView({ onLogin }: { onLogin: (username: string, password: string) => Promise<void> }) {
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin123");
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -478,11 +599,6 @@ function LoginView({ onLogin }: { onLogin: (username: string, password: string) 
         <button className="primary-action" disabled={busy}>
           {busy ? "Signing in..." : "Sign In"}
         </button>
-        <div className="demo-users">
-          <span>admin / admin123</span>
-          <span>manager / manager123</span>
-          <span>salesman / sales123</span>
-        </div>
       </form>
     </main>
   );
@@ -514,7 +630,7 @@ function PosView({
 }: {
   products: Product[];
   onCheckout: (input: {
-    items: Array<{ product_id: string; quantity: number; discount: number }>;
+    items: Array<{ product_variant_id: string; quantity: number; discount: number }>;
     discount: number;
     payment_method: PaymentMethod;
     customer_name?: string;
@@ -531,29 +647,46 @@ function PosView({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const categories = useMemo(() => Array.from(new Set(products.map((item) => item.category))), [products]);
-  const filteredProducts = useMemo(() => {
-    const value = query.trim().toLowerCase();
-    if (!value) return products;
-    return products.filter((item) =>
-      [item.name, item.category, item.barcode ?? ""].some((field) => field.toLowerCase().includes(value))
-    );
-  }, [products, query]);
+  const catalogRows = useMemo(() => {
+    const rows: Array<{ product: Product; variant: ProductVariant }> = [];
+    for (const p of products) {
+      for (const v of activeVariants(p)) {
+        rows.push({ product: p, variant: v });
+      }
+    }
+    return rows;
+  }, [products]);
 
-  const subtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity - item.discount, 0);
+  const categories = useMemo(
+    () => Array.from(new Set(products.map((item) => item.category))),
+    [products]
+  );
+  const filteredRows = useMemo(() => {
+    const value = query.trim().toLowerCase();
+    if (!value) return catalogRows;
+    return catalogRows.filter(
+      ({ product, variant }) =>
+        [product.name, product.category, variant.barcode ?? ""].some((field) => field.toLowerCase().includes(value)) ||
+        lineLabelForVariant(product, variant).toLowerCase().includes(value)
+    );
+  }, [catalogRows, query]);
+
+  const posCatalogByWeight = useMemo(() => groupPosCatalogRows(filteredRows), [filteredRows]);
+
+  const subtotal = cart.reduce((sum, item) => sum + item.variant.price * item.quantity - item.discount, 0);
   const total = Math.max(0, subtotal - overallDiscount);
   const grossProfit = cart.reduce(
-    (sum, item) => sum + (item.product.price - item.product.cost) * item.quantity - item.discount,
+    (sum, item) => sum + (item.variant.price - item.variant.cost) * item.quantity - item.discount,
     0
   );
 
-  function addToCart(product: Product) {
+  function addToCart(product: Product, variant: ProductVariant) {
     setCart((current) => {
       const u = product.unit_type;
-      const existing = current.find((item) => item.product.id === product.id);
+      const existing = current.find((item) => item.variant.id === variant.id);
       if (existing) {
         return current.map((item) =>
-          item.product.id === product.id
+          item.variant.id === variant.id
             ? {
                 ...item,
                 quantity: roundQty(item.quantity + cartQuantityDelta(u), u)
@@ -561,14 +694,14 @@ function PosView({
             : item
         );
       }
-      return [...current, { product, quantity: defaultCartQuantity(u), discount: 0 }];
+      return [...current, { product, variant, quantity: defaultCartQuantity(u), discount: 0 }];
     });
   }
 
-  function updateCart(productId: string, patch: Partial<Pick<CartItem, "quantity" | "discount">>) {
+  function updateCart(variantId: string, patch: Partial<Pick<CartItem, "quantity" | "discount">>) {
     setCart((current) =>
       current.map((item) => {
-        if (item.product.id !== productId) return item;
+        if (item.variant.id !== variantId) return item;
         const u = item.product.unit_type;
         const nextQty =
           patch.quantity !== undefined
@@ -583,6 +716,10 @@ function PosView({
     );
   }
 
+  function removeCartLine(variantId: string) {
+    setCart((current) => current.filter((item) => item.variant.id !== variantId));
+  }
+
   async function checkout() {
     setError(null);
     if (cart.length === 0) {
@@ -594,7 +731,7 @@ function PosView({
     try {
       await onCheckout({
         items: cart.map((item) => ({
-          product_id: item.product.id,
+          product_variant_id: item.variant.id,
           quantity: item.quantity,
           discount: item.discount
         })),
@@ -637,18 +774,45 @@ function PosView({
           </div>
         </div>
 
-        <div className="product-grid">
-          {filteredProducts.map((product) => (
-            <button key={product.id} className="product-tile" onClick={() => addToCart(product)}>
-              <span>{product.category}</span>
-              <strong>{product.name}</strong>
-              <small>
-                {money.format(product.price)} / {product.unit_type}
-              </small>
-              <em className={product.stock <= product.low_stock ? "low" : ""}>
-                {number.format(product.stock)} {product.unit_type} in stock
-              </em>
-            </button>
+        <div className="pos-catalog-groups">
+          {posCatalogByWeight.map((group) => (
+            <div className="pos-catalog-group" key={`${group.sortKey}-${group.title}`}>
+              <h4 className="pos-weight-heading">{group.title}</h4>
+              <div className="product-grid">
+                {group.rows.map(({ product, variant }) => {
+                  const imageUrl = productImageSrc(product.image_path);
+                  const sizeLabel = lineLabelForVariant(product, variant);
+                  return (
+                    <button
+                      key={variant.id}
+                      className="product-tile"
+                      type="button"
+                      onClick={() => addToCart(product, variant)}
+                    >
+                      {imageUrl ? (
+                        <div className="product-tile-image-wrap">
+                          <img className="product-tile-image" src={imageUrl} alt="" />
+                        </div>
+                      ) : (
+                        <div className="product-tile-image-placeholder" aria-hidden>
+                          <ImageIcon size={32} strokeWidth={1.5} />
+                        </div>
+                      )}
+                      <div className="product-tile-body">
+                        <span>{product.category}</span>
+                        <strong>{sizeLabel}</strong>
+                        <small>
+                          {money.format(variant.price)} / {product.unit_type}
+                        </small>
+                        <em className={variant.stock <= variant.low_stock ? "low" : ""}>
+                          {number.format(variant.stock)} {product.unit_type} in stock
+                        </em>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           ))}
         </div>
       </div>
@@ -659,7 +823,7 @@ function PosView({
             <p className="eyebrow">Current sale</p>
             <h3>Cart</h3>
           </div>
-          <button className="icon-button" onClick={() => setCart([])} title="Clear cart">
+          <button className="icon-button" onClick={() => setCart([])} title="Remove all items from cart">
             <Trash2 size={17} />
           </button>
         </div>
@@ -668,19 +832,36 @@ function PosView({
           {cart.length === 0 ? (
             <div className="empty-state">No items added.</div>
           ) : (
-            cart.map((item) => (
-              <div className="cart-line" key={item.product.id}>
+            cart.map((item) => {
+              const cap = lineLabelForVariant(item.product, item.variant);
+              const lineWeightTotal =
+                item.quantity > 1
+                  ? formatLineVariantWeightTotal(item.product.unit_type, item.variant.weight, item.quantity)
+                  : null;
+              return (
+              <div className="cart-line" key={item.variant.id}>
                 <div className="cart-line-main">
-                  <strong>{item.product.name}</strong>
-                  <small>
-                    {money.format(item.product.price)} / {item.product.unit_type}
-                  </small>
+                  <div className="cart-line-main-text">
+                    <strong>{cap}</strong>
+                    <small>
+                      {money.format(item.variant.price)} / {item.product.unit_type}
+                    </small>
+                    {lineWeightTotal && <div className="cart-line-weight-total">{lineWeightTotal}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-button small danger-ghost"
+                    onClick={() => removeCartLine(item.variant.id)}
+                    title="Remove this line from cart"
+                  >
+                    <X size={16} />
+                  </button>
                 </div>
                 <div className="qty-controls">
                   <button
                     className="icon-button small"
                     onClick={() =>
-                      updateCart(item.product.id, {
+                      updateCart(item.variant.id, {
                         quantity: item.quantity - cartQuantityDelta(item.product.unit_type)
                       })
                     }
@@ -693,12 +874,12 @@ function PosView({
                     min={minCartQuantity(item.product.unit_type)}
                     step={cartQuantityStep(item.product.unit_type)}
                     value={item.quantity}
-                    onChange={(event) => updateCart(item.product.id, { quantity: Number(event.target.value) || 0 })}
+                    onChange={(event) => updateCart(item.variant.id, { quantity: Number(event.target.value) || 0 })}
                   />
                   <button
                     className="icon-button small"
                     onClick={() =>
-                      updateCart(item.product.id, {
+                      updateCart(item.variant.id, {
                         quantity: item.quantity + cartQuantityDelta(item.product.unit_type)
                       })
                     }
@@ -713,12 +894,13 @@ function PosView({
                     type="number"
                     min="0"
                     value={item.discount}
-                    onChange={(event) => updateCart(item.product.id, { discount: Number(event.target.value) || 0 })}
+                    onChange={(event) => updateCart(item.variant.id, { discount: Number(event.target.value) || 0 })}
                   />
                 </label>
-                <strong className="line-total">{money.format(item.product.price * item.quantity - item.discount)}</strong>
+                <strong className="line-total">{money.format(item.variant.price * item.quantity - item.discount)}</strong>
               </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -848,7 +1030,11 @@ function InventoryView({
             rawMaterials={rawMaterials}
             onEdit={setEditingMaterial}
             onDelete={async (material) => {
-              if (window.confirm(`Delete ${material.name}? It will be hidden from inventory lists.`)) {
+              if (
+                window.confirm(
+                  `Delete “${material.name}” from raw materials?\n\nThis action cannot be undone. The item will be removed and will no longer appear in your lists.`
+                )
+              ) {
                 await onDeleteRawMaterial(material.id);
               }
             }}
@@ -930,57 +1116,146 @@ function ProductForm({
   initialProduct,
   submitLabel = "Add Product",
   onCancel,
-  onSubmit
+  onSubmit,
+  onSetProductImage,
+  onClearProductImage
 }: {
   initialProduct?: Product;
   submitLabel?: string;
   onCancel?: () => void;
   onSubmit: (input: ProductFormValues) => Promise<void>;
+  /** When set (edit mode), "Choose image" copies the file and updates the product immediately. */
+  onSetProductImage?: (sourcePath: string) => Promise<void>;
+  onClearProductImage?: () => Promise<void>;
 }) {
   const [name, setName] = useState(initialProduct?.name ?? "");
   const [category, setCategory] = useState(initialProduct?.category ?? "Cakes");
   const [unitType, setUnitType] = useState(initialProduct?.unit_type ?? "unit");
-  const [price, setPrice] = useState(initialProduct?.price ?? 0);
-  const [cost, setCost] = useState(initialProduct?.cost ?? 0);
-  const [stock, setStock] = useState(initialProduct?.stock ?? 0);
-  const [lowStock, setLowStock] = useState(initialProduct?.low_stock ?? 0);
-  const [barcode, setBarcode] = useState(initialProduct?.barcode ?? "");
+  const [variants, setVariants] = useState<ProductVariantFormRow[]>(() => mapInitialVariants(initialProduct));
+  /** Picked file path for new products (saved to DB after the product is created). */
+  const [pendingImagePath, setPendingImagePath] = useState<string | null>(null);
+  const [imageBusy, setImageBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const storedPreview = productImageSrc(initialProduct?.image_path);
+  const pendingPreview = pendingImagePath ? productImageSrc(pendingImagePath) : null;
+  const showFormImage = initialProduct ? storedPreview : pendingPreview;
 
   useEffect(() => {
     setName(initialProduct?.name ?? "");
     setCategory(initialProduct?.category ?? "Cakes");
     setUnitType(initialProduct?.unit_type ?? "unit");
-    setPrice(initialProduct?.price ?? 0);
-    setCost(initialProduct?.cost ?? 0);
-    setStock(initialProduct?.stock ?? 0);
-    setLowStock(initialProduct?.low_stock ?? 0);
-    setBarcode(initialProduct?.barcode ?? "");
+    setVariants(mapInitialVariants(initialProduct));
+    setPendingImagePath(null);
   }, [initialProduct]);
+
+  async function pickProductImage() {
+    setError(null);
+    const selected = await open({
+      title: "Product photo",
+      multiple: false,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] }]
+    });
+    if (selected == null) {
+      return;
+    }
+    const path = Array.isArray(selected) ? selected[0] : selected;
+    if (!path) {
+      return;
+    }
+    if (onSetProductImage) {
+      setImageBusy(true);
+      try {
+        await onSetProductImage(path);
+      } catch (err) {
+        setError(getErrorMessage(err));
+      } finally {
+        setImageBusy(false);
+      }
+    } else {
+      setPendingImagePath(path);
+    }
+  }
+
+  async function clearImage() {
+    setError(null);
+    if (onClearProductImage) {
+      setImageBusy(true);
+      try {
+        await onClearProductImage();
+      } catch (err) {
+        setError(getErrorMessage(err));
+      } finally {
+        setImageBusy(false);
+      }
+    } else {
+      setPendingImagePath(null);
+    }
+  }
+
+  function updateVariantRow(index: number, patch: Partial<ProductVariantFormRow>) {
+    setVariants((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  }
+
+  function addVariantRow() {
+    setVariants((rows) => [...rows, defaultVariantRow()]);
+  }
+
+  function removeVariantRow(index: number) {
+    setVariants((rows) => (rows.length <= 1 ? rows : rows.filter((_, i) => i !== index)));
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
+    if (variants.length === 0) {
+      setError("Add at least one size/weight option.");
+      return;
+    }
     setBusy(true);
     try {
+      const mapped: ProductVariantInput[] = [];
+      for (let i = 0; i < variants.length; i++) {
+        const v = variants[i]!;
+        const w = parseVariantWeightInput(v.weight);
+        if (Number.isNaN(w as number)) {
+          setError("Enter a valid weight for each option, or leave it blank.");
+          setBusy(false);
+          return;
+        }
+        if (v.price < 0 || v.cost < 0 || v.stock < 0 || v.low_stock < 0) {
+          setError("Price, cost, and stock values must be zero or positive.");
+          setBusy(false);
+          return;
+        }
+        mapped.push({
+          id: v.id,
+          weight: w,
+          price: v.price,
+          cost: v.cost,
+          stock: v.stock,
+          low_stock: v.low_stock,
+          barcode: v.barcode.trim() || undefined,
+          sort_order: i
+        });
+      }
+      if (!mapped.some((m) => m.price > 0)) {
+        setError("Set a sale price greater than zero for at least one option.");
+        setBusy(false);
+        return;
+      }
       await onSubmit({
         name,
         category,
         unit_type: unitType,
-        price,
-        cost,
-        stock,
-        low_stock: lowStock,
-        barcode: barcode.trim() || undefined
+        variants: mapped,
+        pendingImagePath: pendingImagePath ?? undefined
       });
       if (!initialProduct) {
         setName("");
-        setPrice(0);
-        setCost(0);
-        setStock(0);
-        setLowStock(0);
-        setBarcode("");
+        setVariants([defaultVariantRow()]);
+        setPendingImagePath(null);
       }
     } catch (err) {
       setError(getErrorMessage(err));
@@ -997,6 +1272,34 @@ function ProductForm({
           <h3>{initialProduct ? "Edit Product" : "New Product"}</h3>
         </div>
         <PackagePlus size={20} />
+      </div>
+      <div className="product-form-image-block">
+        <div className="product-form-image-preview">
+          {showFormImage ? (
+            <img src={showFormImage} alt="" className="product-form-image" />
+          ) : (
+            <div className="product-form-image-empty">
+              <ImageIcon size={28} strokeWidth={1.5} />
+            </div>
+          )}
+        </div>
+        <div className="product-form-image-actions">
+          <button
+            type="button"
+            className="secondary-action"
+            disabled={imageBusy}
+            onClick={() => {
+              void pickProductImage();
+            }}
+          >
+            {imageBusy ? "Working…" : initialProduct ? "Change image" : "Upload image"}
+          </button>
+          {(initialProduct?.image_path || pendingImagePath) && (
+            <button type="button" className="secondary-action" disabled={imageBusy} onClick={() => void clearImage()}>
+              Remove image
+            </button>
+          )}
+        </div>
       </div>
       <label>
         Product name
@@ -1018,52 +1321,117 @@ function ProductForm({
           </select>
         </label>
       </div>
-      <div className="form-grid-two">
-        <label>
-          Sale price
-          <input type="number" min="0" value={price} onChange={(event) => setPrice(Number(event.target.value))} />
-        </label>
-        <label>
-          Cost
-          <input type="number" min="0" value={cost} onChange={(event) => setCost(Number(event.target.value))} />
-        </label>
+      <p className="muted product-weight-hint" style={{ marginTop: 0 }}>
+        Add one row per size (e.g. 0.5 lb, 1 lb, 2 lb). Each row has its own price, stock, and optional barcode. Weight
+        is in the same unit you selected above.
+      </p>
+      <div className="product-variants-editor">
+        {variants.map((row, index) => (
+          <div key={row.id ?? `new-${index}`} className="form-grid-nested" style={{ marginBottom: 12, padding: 12, border: "1px solid var(--border, #2a2a2a)", borderRadius: 8 }}>
+            <div className="form-grid-two">
+              <label>
+                Weight / size ({unitType === "unit" ? "g" : unitType})
+                <input
+                  type="number"
+                  min="0"
+                  step={unitType === "kg" || unitType === "lb" ? "0.001" : "1"}
+                  value={row.weight}
+                  onChange={(event) => updateVariantRow(index, { weight: event.target.value })}
+                  placeholder="Optional"
+                />
+              </label>
+              <label>
+                Barcode
+                <input
+                  value={row.barcode}
+                  onChange={(event) => updateVariantRow(index, { barcode: event.target.value })}
+                  placeholder="Optional"
+                />
+              </label>
+            </div>
+            <div className="form-grid-two">
+              <label>
+                Sale price
+                <input
+                  type="number"
+                  min="0"
+                  value={row.price}
+                  onChange={(event) => updateVariantRow(index, { price: Number(event.target.value) || 0 })}
+                />
+              </label>
+              <label>
+                Cost
+                <input
+                  type="number"
+                  min="0"
+                  value={row.cost}
+                  onChange={(event) => updateVariantRow(index, { cost: Number(event.target.value) || 0 })}
+                />
+              </label>
+            </div>
+            <div className="form-grid-two">
+              <label>
+                Stock
+                <input
+                  type="number"
+                  min="0"
+                  value={row.stock}
+                  onChange={(event) => updateVariantRow(index, { stock: Number(event.target.value) || 0 })}
+                />
+              </label>
+              <label>
+                Low stock alert
+                <input
+                  type="number"
+                  min="0"
+                  value={row.low_stock}
+                  onChange={(event) => updateVariantRow(index, { low_stock: Number(event.target.value) || 0 })}
+                />
+              </label>
+            </div>
+            {variants.length > 1 && (
+              <button type="button" className="secondary-action danger-ghost" onClick={() => removeVariantRow(index)}>
+                Remove this option
+              </button>
+            )}
+          </div>
+        ))}
+        <button type="button" className="secondary-action" onClick={addVariantRow}>
+          <Plus size={16} /> Add size / weight
+        </button>
       </div>
-      <div className="form-grid-two">
-        <label>
-          Opening stock
-          <input type="number" min="0" value={stock} onChange={(event) => setStock(Number(event.target.value))} />
-        </label>
-        <label>
-          Low stock alert
-          <input type="number" min="0" value={lowStock} onChange={(event) => setLowStock(Number(event.target.value))} />
-        </label>
-      </div>
-      <label>
-        Barcode
-        <input value={barcode} onChange={(event) => setBarcode(event.target.value)} placeholder="Optional" />
-      </label>
       {error && <div className="form-error">{error}</div>}
       <div className="form-actions">
-        {initialProduct && (
+        {initialProduct && variants[0] && (
           <button
             type="button"
             className="secondary-action"
-            onClick={() =>
-              printProductLabel({
-                ...initialProduct,
-                name: name.trim() || initialProduct.name,
-                category: category.trim() || initialProduct.category,
-                unit_type: unitType,
-                price,
-                cost,
-                stock,
-                low_stock: lowStock,
-                barcode: barcode.trim() || undefined
-              })
-            }
+            onClick={() => {
+              const r = variants[0]!;
+              const w = parseVariantWeightInput(r.weight);
+              if (Number.isNaN(w as number)) {
+                return;
+              }
+              const v0: ProductVariant = {
+                id: r.id ?? initialProduct.variants[0]?.id ?? "preview",
+                product_id: initialProduct.id,
+                weight: w,
+                price: r.price,
+                cost: r.cost,
+                stock: r.stock,
+                low_stock: r.low_stock,
+                barcode: r.barcode.trim() || null,
+                sort_order: 0,
+                active: true
+              };
+              printProductLabel(
+                { ...initialProduct, name: name.trim() || initialProduct.name, category, unit_type: unitType },
+                v0
+              );
+            }}
           >
             <Printer size={16} strokeWidth={2} />
-            Print label
+            Print label (first option)
           </button>
         )}
         {onCancel && (
@@ -1071,7 +1439,10 @@ function ProductForm({
             Cancel
           </button>
         )}
-        <button className="secondary-action" disabled={busy || !name.trim() || price <= 0}>
+        <button
+          className="secondary-action"
+          disabled={busy || !name.trim() || !variants.some((v) => v.price > 0)}
+        >
           {busy ? "Saving..." : submitLabel}
         </button>
       </div>
@@ -1083,17 +1454,24 @@ function ProductManagementView({
   products,
   onCreateProduct,
   onUpdateProduct,
-  onDeleteProduct
+  onDeleteProduct,
+  onSetProductImage,
+  onClearProductImage
 }: {
   products: Product[];
   onCreateProduct: (input: ProductFormValues) => Promise<void>;
   onUpdateProduct: (input: ProductFormValues & { id: string }) => Promise<void>;
   onDeleteProduct: (id: string) => Promise<void>;
+  onSetProductImage: (productId: string, sourcePath: string) => Promise<void>;
+  onClearProductImage: (productId: string) => Promise<void>;
 }) {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const liveEditing = editingProduct
+    ? (products.find((p) => p.id === editingProduct.id) ?? editingProduct)
+    : null;
   const totalProducts = products.length;
-  const lowStockProducts = products.filter((product) => product.stock <= product.low_stock).length;
-  const inventoryValue = products.reduce((sum, product) => sum + product.cost * product.stock, 0);
+  const lowStockProducts = countLowStockVariants(products);
+  const inventoryValue = sumProductInventoryValue(products);
 
   return (
     <section className="products-layout">
@@ -1126,7 +1504,11 @@ function ProductManagementView({
             canEdit
             onEdit={setEditingProduct}
             onDelete={async (product) => {
-              if (window.confirm(`Delete ${product.name}? It will be hidden from POS and inventory lists.`)) {
+              if (
+                window.confirm(
+                  `Delete “${product.name}” and all of its size/weight options from the catalog?\n\nThis action cannot be undone. The product will be removed and will no longer appear in POS or inventory.`
+                )
+              ) {
                 await onDeleteProduct(product.id);
               }
             }}
@@ -1134,14 +1516,17 @@ function ProductManagementView({
         </div>
       </div>
 
-      {editingProduct && (
+      {liveEditing && (
         <EditModal title="Edit Product" onClose={() => setEditingProduct(null)}>
           <ProductForm
-            initialProduct={editingProduct}
+            initialProduct={liveEditing}
             submitLabel="Save Product"
+            onSetProductImage={async (sourcePath) => onSetProductImage(liveEditing.id, sourcePath)}
+            onClearProductImage={async () => onClearProductImage(liveEditing.id)}
             onCancel={() => setEditingProduct(null)}
             onSubmit={async (input) => {
-              await onUpdateProduct({ ...input, id: editingProduct.id });
+              const { pendingImagePath: _ignore, ...fields } = input;
+              await onUpdateProduct({ ...fields, id: liveEditing.id });
               setEditingProduct(null);
             }}
           />
@@ -1168,6 +1553,7 @@ function ProductActionTable({
         <thead>
           <tr>
             <th>Product</th>
+            <th>Size / weight</th>
             <th>Category</th>
             <th>Unit</th>
             <th>Price</th>
@@ -1180,37 +1566,59 @@ function ProductActionTable({
           </tr>
         </thead>
         <tbody>
-          {products.map((product) => (
-            <tr key={product.id} className={product.stock <= product.low_stock ? "risk-row" : ""}>
-              <td>{product.name}</td>
-              <td>{product.category}</td>
-              <td>{product.unit_type}</td>
-              <td>{money.format(product.price)}</td>
-              <td>
-                {number.format(product.stock)} {product.unit_type}
-              </td>
-              <td>
-                {number.format(product.low_stock)} {product.unit_type}
-              </td>
-              <td>{money.format(product.cost)}</td>
-              <td>{product.barcode || "-"}</td>
-              <td className="col-label-print">
-                <button
-                  type="button"
-                  className="icon-button small"
-                  onClick={() => printProductLabel(product)}
-                  title="Print 2×1 price label"
-                >
-                  <Printer size={14} />
-                </button>
-              </td>
-              {canEdit && (
+          {products.flatMap((product) => {
+            const vs = activeVariants(product);
+            if (vs.length === 0) {
+              return [
+                <tr key={product.id} className="risk-row">
+                  <td>{product.name}</td>
+                  <td colSpan={9}>
+                    <em className="muted">No active sizes — edit to add options.</em>
+                  </td>
+                  {canEdit && (
+                    <td>
+                      <ActionButtons onEdit={() => onEdit(product)} onDelete={() => onDelete(product)} />
+                    </td>
+                  )}
+                </tr>
+              ];
+            }
+            return vs.map((variant, i) => (
+              <tr
+                key={variant.id}
+                className={variant.stock <= variant.low_stock ? "risk-row" : ""}
+              >
+                {i === 0 ? <td rowSpan={vs.length}>{product.name}</td> : null}
+                <td>{formatVariantWeightCaption(product.unit_type, variant.weight) ?? "—"}</td>
+                {i === 0 ? <td rowSpan={vs.length}>{product.category}</td> : null}
+                {i === 0 ? <td rowSpan={vs.length}>{product.unit_type}</td> : null}
+                <td>{money.format(variant.price)}</td>
                 <td>
-                  <ActionButtons onEdit={() => onEdit(product)} onDelete={() => onDelete(product)} />
+                  {number.format(variant.stock)} {product.unit_type}
                 </td>
-              )}
-            </tr>
-          ))}
+                <td>
+                  {number.format(variant.low_stock)} {product.unit_type}
+                </td>
+                <td>{money.format(variant.cost)}</td>
+                <td>{variant.barcode || "—"}</td>
+                <td className="col-label-print">
+                  <button
+                    type="button"
+                    className="icon-button small"
+                    onClick={() => printProductLabel(product, variant)}
+                    title="Print 2×1 price label"
+                  >
+                    <Printer size={14} />
+                  </button>
+                </td>
+                {canEdit && i === 0 ? (
+                  <td rowSpan={vs.length}>
+                    <ActionButtons onEdit={() => onEdit(product)} onDelete={() => onDelete(product)} />
+                  </td>
+                ) : null}
+              </tr>
+            ));
+          })}
         </tbody>
       </table>
     </div>
@@ -1396,7 +1804,13 @@ function WasteRecordsTable({ entries }: { entries: AppData["waste_entries"] }) {
             <tr key={entry.id}>
               <td>{formatDate(entry.created_at)}</td>
               <td>{entry.item_name}</td>
-              <td>{entry.item_type === "product" ? "Product" : "Raw material"}</td>
+              <td>
+                {entry.item_type === "raw_material"
+                  ? "Raw material"
+                  : entry.item_type === "product_variant" || entry.item_type === "product"
+                    ? "Product"
+                    : entry.item_type}
+              </td>
               <td>{number.format(entry.quantity)}</td>
               <td>{entry.reason}</td>
               <td>{money.format(entry.cost_loss)}</td>
@@ -1445,9 +1859,15 @@ function StockInForm({
   const [reason, setReason] = useState("purchase");
   const [busy, setBusy] = useState(false);
 
+  const variantOptions = useMemo(() => flatProductVariantOptions(products), [products]);
+
   useEffect(() => {
-    setItemId(itemType === "raw_material" ? rawMaterials[0]?.id ?? "" : products[0]?.id ?? "");
-  }, [itemType, products, rawMaterials]);
+    if (itemType === "raw_material") {
+      setItemId(rawMaterials[0]?.id ?? "");
+    } else {
+      setItemId(variantOptions[0]?.id ?? "");
+    }
+  }, [itemType, rawMaterials, variantOptions]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1466,8 +1886,6 @@ function StockInForm({
       setBusy(false);
     }
   }
-
-  const options = itemType === "raw_material" ? rawMaterials : products;
 
   return (
     <form className="form-panel" onSubmit={submit}>
@@ -1493,11 +1911,17 @@ function StockInForm({
       <label>
         Item
         <select value={itemId} onChange={(event) => setItemId(event.target.value)}>
-          {options.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.name}
-            </option>
-          ))}
+          {itemType === "raw_material"
+            ? rawMaterials.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))
+            : variantOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
         </select>
       </label>
       <label>
@@ -1541,15 +1965,20 @@ function WasteForm({
     reason: string;
   }) => Promise<void>;
 }) {
+  const variantOptions = useMemo(() => flatProductVariantOptions(products), [products]);
   const [itemType, setItemType] = useState<InventoryItemType>("product");
-  const [itemId, setItemId] = useState(products[0]?.id ?? "");
+  const [itemId, setItemId] = useState(variantOptions[0]?.id ?? "");
   const [quantity, setQuantity] = useState(1);
   const [reason, setReason] = useState("expired");
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setItemId(itemType === "raw_material" ? rawMaterials[0]?.id ?? "" : products[0]?.id ?? "");
-  }, [itemType, products, rawMaterials]);
+    if (itemType === "raw_material") {
+      setItemId(rawMaterials[0]?.id ?? "");
+    } else {
+      setItemId(variantOptions[0]?.id ?? "");
+    }
+  }, [itemType, rawMaterials, variantOptions]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -1561,8 +1990,6 @@ function WasteForm({
       setBusy(false);
     }
   }
-
-  const options = itemType === "raw_material" ? rawMaterials : products;
 
   return (
     <form className="form-panel warning-panel" onSubmit={submit}>
@@ -1588,11 +2015,17 @@ function WasteForm({
       <label>
         Item
         <select value={itemId} onChange={(event) => setItemId(event.target.value)}>
-          {options.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.name}
-            </option>
-          ))}
+          {itemType === "raw_material"
+            ? rawMaterials.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))
+            : variantOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
         </select>
       </label>
       <label>
@@ -1624,14 +2057,17 @@ function ProductionView({
   recipes: Recipe[];
   products: Product[];
   batches: Array<{ id: string; product_name: string; quantity: number; total_cost: number; notes: string; created_at: string }>;
-  onProduce: (input: { product_id: string; quantity: number; notes?: string }) => Promise<void>;
+  onProduce: (input: { product_id: string; product_variant_id?: string; quantity: number; notes?: string }) => Promise<void>;
 }) {
   const [productId, setProductId] = useState(recipes[0]?.product_id ?? "");
+  const [variantId, setVariantId] = useState("");
   const [quantity, setQuantity] = useState(1);
   const [notes, setNotes] = useState("");
   const [busy, setBusy] = useState(false);
   const selectedRecipe = recipes.find((recipe) => recipe.product_id === productId);
   const selectedProduct = products.find((product) => product.id === productId);
+  const variants = selectedProduct ? activeVariants(selectedProduct) : [];
+  const selectedVariant = variants.find((v) => v.id === variantId);
   const estimatedCost = selectedRecipe
     ? selectedRecipe.ingredients.reduce(
         (sum, ingredient) => sum + ingredient.quantity * (quantity / selectedRecipe.yield_qty) * ingredient.cost_per_unit,
@@ -1643,11 +2079,21 @@ function ProductionView({
     if (!productId && recipes[0]) setProductId(recipes[0].product_id);
   }, [productId, recipes]);
 
+  useEffect(() => {
+    const vs = selectedProduct ? activeVariants(selectedProduct) : [];
+    setVariantId(vs[0]?.id ?? "");
+  }, [productId, selectedProduct]);
+
   async function submit(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     try {
-      await onProduce({ product_id: productId, quantity, notes });
+      await onProduce({
+        product_id: productId,
+        product_variant_id: variantId || undefined,
+        quantity,
+        notes
+      });
       setQuantity(1);
       setNotes("");
     } finally {
@@ -1676,6 +2122,17 @@ function ProductionView({
           </select>
         </label>
         <label>
+          Add output to size / weight
+          <select value={variantId} onChange={(event) => setVariantId(event.target.value)} disabled={variants.length === 0}>
+            {variants.map((v) => (
+              <option key={v.id} value={v.id}>
+                {formatVariantWeightCaption(selectedProduct?.unit_type ?? "unit", v.weight) ?? "Option"} (stock{" "}
+                {number.format(v.stock)})
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           Quantity to produce
           <input type="number" min="0.001" step="0.001" value={quantity} onChange={(event) => setQuantity(Number(event.target.value))} />
         </label>
@@ -1686,9 +2143,11 @@ function ProductionView({
 
         <div className="recipe-summary">
           <div>
-            <span>Current stock</span>
+            <span>Current stock (this size)</span>
             <strong>
-              {selectedProduct ? `${number.format(selectedProduct.stock)} ${selectedProduct.unit_type}` : "-"}
+              {selectedProduct && selectedVariant
+                ? `${number.format(selectedVariant.stock)} ${selectedProduct.unit_type}`
+                : "-"}
             </strong>
           </div>
           <div>
@@ -1700,7 +2159,7 @@ function ProductionView({
             <strong>{money.format(quantity > 0 ? estimatedCost / quantity : 0)}</strong>
           </div>
         </div>
-        <button className="primary-action" disabled={busy || !productId}>
+        <button className="primary-action" disabled={busy || !productId || !variantId}>
           {busy ? "Posting batch..." : "Post Production Batch"}
         </button>
       </form>
@@ -1755,6 +2214,122 @@ function ProductionView({
   );
 }
 
+const DATE_PRESET_ROWS: { key: DateRangePreset; label: string }[] = [
+  { key: "today", label: "Today" },
+  { key: "yesterday", label: "Yesterday" },
+  { key: "week", label: "This week" },
+  { key: "month", label: "This month" }
+];
+
+function DateRangeBar({
+  mode,
+  onMode,
+  customStart,
+  customEnd,
+  onCustomStart,
+  onCustomEnd
+}: {
+  mode: DateRangeMode;
+  onMode: (m: DateRangeMode) => void;
+  customStart: string;
+  customEnd: string;
+  onCustomStart: (v: string) => void;
+  onCustomEnd: (v: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => {
+      if (wrapRef.current?.contains(e.target as Node)) return;
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", h, true);
+    return () => document.removeEventListener("mousedown", h, true);
+  }, [open]);
+
+  return (
+    <div className="date-range-bar-wrap" ref={wrapRef}>
+      <div className="date-range-bar">
+        {DATE_PRESET_ROWS.map(({ key, label }) => (
+          <button
+            type="button"
+            key={key}
+            className={mode === key ? "date-range-pill is-active" : "date-range-pill"}
+            onClick={() => {
+              onMode(key);
+              setOpen(false);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+        <button
+          type="button"
+          className={
+            mode === "custom"
+              ? "date-range-pill date-range-pill-icon is-active"
+              : "date-range-pill date-range-pill-icon"
+          }
+          title="Custom date range"
+          aria-label="Custom date range"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <Calendar size={16} strokeWidth={2} />
+        </button>
+      </div>
+      {open && (
+        <div className="date-range-popover" role="dialog" aria-label="Custom date range">
+          <div className="date-range-popover-body">
+            <label>
+              From
+              <input
+                type="date"
+                value={customStart}
+                onChange={(e) => onCustomStart(e.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                value={customEnd}
+                onChange={(e) => onCustomEnd(e.target.value)}
+              />
+            </label>
+            <div className="date-range-popover-actions">
+              <button
+                type="button"
+                className="primary-action date-range-apply"
+                onClick={() => {
+                  onMode("custom");
+                  setOpen(false);
+                }}
+              >
+                Apply
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const REPORT_TABS: Array<{
+  id: ReportTab;
+  label: string;
+  icon: ElementType;
+}> = [
+  { id: "overview", label: "Overview", icon: LayoutDashboard },
+  { id: "sales", label: "Sales", icon: FileText },
+  { id: "movement", label: "Movement", icon: ClipboardList },
+  { id: "performance", label: "Performance", icon: BarChart2 },
+  { id: "cashflow", label: "Cash flow", icon: Banknote },
+  { id: "losses", label: "Losses", icon: AlertTriangle }
+];
+
 function ReportsView({
   data,
   currentUser,
@@ -1768,14 +2343,20 @@ function ReportsView({
   onSelectInvoice: (sale: Sale) => void;
   onExpense: (input: { category: string; amount: number; note?: string }) => Promise<Expense>;
 }) {
-  const [reportRange, setReportRange] = useState<ReportRange>("today");
-  const [customStart, setCustomStart] = useState(dateInputValue(new Date()));
-  const [customEnd, setCustomEnd] = useState(dateInputValue(new Date()));
+  const [dateMode, setDateMode] = useState<DateRangeMode>("today");
+  const [customStart, setCustomStart] = useState(() => defaultCustomRangeStart());
+  const [customEnd, setCustomEnd] = useState(() => dateInputValue(new Date()));
+  const [reportTab, setReportTab] = useState<ReportTab>("overview");
+
   const todayBounds = getReportBounds("today");
   const weekBounds = getReportBounds("week");
   const monthBounds = getReportBounds("month");
-  const activeBounds =
-    reportRange === "custom" ? getCustomReportBounds(customStart, customEnd) : getReportBounds(reportRange);
+  const activeBounds = useMemo(
+    () =>
+      dateMode === "custom" ? getCustomReportBounds(customStart, customEnd) : getReportBounds(dateMode),
+    [dateMode, customStart, customEnd]
+  );
+
   const filteredSales = useMemo(
     () => data.recent_sales.filter((sale) => isWithinDateRange(sale.created_at, activeBounds.start, activeBounds.end)),
     [activeBounds.end, activeBounds.start, data.recent_sales]
@@ -1784,20 +2365,38 @@ function ReportsView({
     () => filteredSales.filter((sale) => isInvoiceActive(sale)),
     [filteredSales]
   );
+
+  const filteredMovements = useMemo(
+    () =>
+      data.movements.filter((m) => isWithinDateRange(m.created_at, activeBounds.start, activeBounds.end)),
+    [activeBounds.end, activeBounds.start, data.movements]
+  );
+  const filteredWaste = useMemo(
+    () =>
+      data.waste_entries.filter((w) => isWithinDateRange(w.created_at, activeBounds.start, activeBounds.end)),
+    [activeBounds.end, activeBounds.start, data.waste_entries]
+  );
+  const filteredExpenses = useMemo(
+    () =>
+      data.expenses.filter((e) => isWithinDateRange(e.created_at, activeBounds.start, activeBounds.end)),
+    [activeBounds.end, activeBounds.start, data.expenses]
+  );
+
   const bestSellers = useMemo(() => {
     const map = new Map<string, { name: string; qty: number; total: number }>();
     filteredActiveSales.forEach((sale) => {
       sale.items.forEach((item) => {
-        const current = map.get(item.product_id) ?? { name: item.product_name, qty: 0, total: 0 };
+        const key = item.product_variant_id?.trim() || `${item.product_id}:${item.product_name}`;
+        const current = map.get(key) ?? { name: item.product_name, qty: 0, total: 0 };
         current.qty += item.quantity;
         current.total += item.line_total;
-        map.set(item.product_id, current);
+        map.set(key, current);
       });
     });
     return Array.from(map.entries())
       .map(([id, item]) => ({ id, ...item }))
       .sort((a, b) => b.total - a.total)
-      .slice(0, 5);
+      .slice(0, 8);
   }, [filteredActiveSales]);
 
   const todaySales = sumSalesInRange(data.recent_sales, todayBounds.start, todayBounds.end);
@@ -1809,95 +2408,105 @@ function ReportsView({
     (sum, sale) => sum + sale.items.reduce((lineSum, item) => lineSum + item.quantity, 0),
     0
   );
+  const wasteLossInPeriod = useMemo(
+    () => filteredWaste.reduce((sum, w) => sum + w.cost_loss, 0),
+    [filteredWaste]
+  );
+  const expensesInPeriod = useMemo(
+    () => filteredExpenses.reduce((sum, e) => sum + e.amount, 0),
+    [filteredExpenses]
+  );
   const canOpenInvoice = canManage(currentUser) || currentUser.role === "salesman";
   const inventoryValue =
-    data.products.reduce((sum, item) => sum + item.cost * item.stock, 0) +
+    sumProductInventoryValue(data.products) +
     data.raw_materials.reduce((sum, item) => sum + item.cost_per_unit * item.stock, 0);
 
+  const periodLabel = formatDateRangeLabel(dateMode, customStart, customEnd);
+
+  const activeTab = REPORT_TABS.find((t) => t.id === reportTab)!;
+
   return (
-    <section className="reports-layout">
-      <div className="report-metrics">
-        <MetricBlock label="Today sales" value={money.format(todaySales)} />
-        <MetricBlock label="This week" value={money.format(weekSales)} />
-        <MetricBlock label="This month" value={money.format(monthSales)} />
-        <MetricBlock label="Expenses today" value={money.format(expensesToday)} />
-      </div>
-
-      <div className="table-panel report-filter-panel">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Sales report</p>
-            <h3>Date Filter</h3>
+    <section className="reports-page">
+      <header className="reports-hero">
+        <div className="reports-hero-left">
+          <h2 className="reports-hero-title">Reports</h2>
+          <div className="report-metrics report-metrics-hero">
+            <MetricBlock label="Today" value={money.format(todaySales)} />
+            <MetricBlock label="This week" value={money.format(weekSales)} />
+            <MetricBlock label="This month" value={money.format(monthSales)} />
+            <MetricBlock label="Expenses today" value={money.format(expensesToday)} />
           </div>
-          <CalendarDays size={20} />
-        </div>
-        <div className="report-filter-grid">
-          <SegmentedControl
-            value={reportRange}
-            options={[
-              { value: "today", label: "Today" },
-              { value: "week", label: "This week" },
-              { value: "month", label: "This month" },
-              { value: "custom", label: "Custom" }
-            ]}
-            onChange={(value) => setReportRange(value as ReportRange)}
-          />
-          <div className="date-inputs">
-            <label>
-              From
-              <input
-                type="date"
-                value={customStart}
-                disabled={reportRange !== "custom"}
-                onChange={(event) => setCustomStart(event.target.value)}
-              />
-            </label>
-            <label>
-              To
-              <input
-                type="date"
-                value={customEnd}
-                disabled={reportRange !== "custom"}
-                onChange={(event) => setCustomEnd(event.target.value)}
-              />
-            </label>
+          <div className="reports-period-bar">
+            <DateRangeBar
+              mode={dateMode}
+              onMode={setDateMode}
+              customStart={customStart}
+              customEnd={customEnd}
+              onCustomStart={setCustomStart}
+              onCustomEnd={setCustomEnd}
+            />
           </div>
         </div>
-        <div className="report-metrics compact">
-          <MetricBlock label="Filtered sales" value={money.format(filteredSalesTotal)} />
-          <MetricBlock label="Active invoices" value={String(filteredActiveSales.length)} />
-          <MetricBlock label="Items sold" value={number.format(filteredItems)} />
-          <MetricBlock label="Discounts" value={money.format(filteredDiscounts)} />
-          <MetricBlock
-            label="Average invoice"
-            value={money.format(
-              filteredActiveSales.length ? filteredSalesTotal / filteredActiveSales.length : 0
-            )}
-          />
-          <MetricBlock label="Inventory value" value={money.format(inventoryValue)} />
+        <aside className="reports-hero-expense">
+          <p className="eyebrow">Add expense</p>
+          <ExpenseForm onSubmit={onExpense} />
+        </aside>
+      </header>
+
+      <nav className="reports-subnav" aria-label="Report sections">
+        {REPORT_TABS.map((tab) => {
+          const Icon = tab.icon;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              className={reportTab === tab.id ? "report-tab is-active" : "report-tab"}
+              onClick={() => setReportTab(tab.id)}
+            >
+              <Icon size={16} strokeWidth={2} />
+              {tab.label}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="report-surface report-surface-wide">
+        <div className="report-panel-head report-panel-head-compact">
+          <h3 className="report-panel-title">
+            {activeTab.label} <span className="report-panel-sep">·</span>{" "}
+            <span className="report-panel-period">{periodLabel}</span>
+          </h3>
         </div>
-      </div>
 
-      <div className="report-metrics">
-        <MetricBlock label="Inventory value" value={money.format(inventoryValue)} />
-        <MetricBlock label="Waste entries" value={String(data.waste_entries.length)} />
-      </div>
+        {reportTab === "overview" && (
+          <div className="report-metrics report-metrics-dense">
+            <MetricBlock label="Sales in period" value={money.format(filteredSalesTotal)} />
+            <MetricBlock label="Active invoices" value={String(filteredActiveSales.length)} />
+            <MetricBlock label="Items sold" value={number.format(filteredItems)} />
+            <MetricBlock label="Discounts" value={money.format(filteredDiscounts)} />
+            <MetricBlock
+              label="Avg. invoice"
+              value={money.format(
+                filteredActiveSales.length ? filteredSalesTotal / filteredActiveSales.length : 0
+              )}
+            />
+            <MetricBlock label="Inventory on hand" value={money.format(inventoryValue)} />
+            <MetricBlock label="Waste loss (period)" value={money.format(wasteLossInPeriod)} />
+            <MetricBlock label="Expenses (period)" value={money.format(expensesInPeriod)} />
+          </div>
+        )}
 
-      <div className="two-column">
-        <div className="stack">
-          <div className="table-panel">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">Sales</p>
-                <h3>Invoices in selected range</h3>
-              </div>
-              <FileText size={20} />
-            </div>
+        {reportTab === "sales" && (
+          <div className="report-table-wrap">
+            <p className="report-inline-summary">
+              {filteredSales.length} invoice{filteredSales.length === 1 ? "" : "s"} (including voided in list)
+            </p>
             <SimpleRows
               rows={filteredSales.map((sale) => ({
                 id: sale.id,
                 title: (sale.voided_at ? "VOID — " : "") + sale.invoice_no,
-                meta: `${sale.payment_method} - ${formatDate(sale.created_at)}`,
+                meta: `${formatReportCustomer(sale)} · ${sale.payment_method} · ${formatDate(sale.created_at)}`,
+                detail: formatReportSaleLineItems(sale),
                 value: money.format(sale.total)
               }))}
               onSelectRow={
@@ -1910,34 +2519,27 @@ function ReportsView({
               }
             />
           </div>
+        )}
 
-          <div className="table-panel">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">Movement</p>
-                <h3>Stock activity</h3>
-              </div>
-              <ClipboardList size={20} />
-            </div>
+        {reportTab === "movement" && (
+          <div className="report-table-wrap">
+            <p className="report-inline-summary">
+              {filteredMovements.length} movement{filteredMovements.length === 1 ? "" : "s"} in this period
+            </p>
             <SimpleRows
-              rows={data.movements.map((movement) => ({
+              rows={filteredMovements.map((movement) => ({
                 id: movement.id,
                 title: movement.item_name,
-                meta: `${movement.reason} - ${movement.direction}`,
+                meta: `${formatDate(movement.created_at)} · ${movement.reason} · ${movement.direction}`,
                 value: number.format(movement.quantity)
               }))}
             />
           </div>
-        </div>
+        )}
 
-        <div className="stack">
-          <div className="table-panel">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">Performance</p>
-                <h3>Best sellers</h3>
-              </div>
-            </div>
+        {reportTab === "performance" && (
+          <div className="report-table-wrap">
+            <p className="report-inline-summary">Top products by line revenue in this period</p>
             <SimpleRows
               rows={bestSellers.map((item) => ({
                 id: item.id,
@@ -1947,26 +2549,58 @@ function ReportsView({
               }))}
             />
           </div>
+        )}
 
-          <ExpenseForm onSubmit={onExpense} />
+        {reportTab === "cashflow" && (
+          <div className="report-cashflow">
+            <div className="report-cashflow-stats">
+              <MetricBlock
+                label="Expenses in period"
+                value={money.format(expensesInPeriod)}
+              />
+              <MetricBlock
+                label="Entries"
+                value={String(filteredExpenses.length)}
+              />
+            </div>
+            <p className="report-cashflow-note">Use <strong>Add expense</strong> in the top bar to record new items.</p>
+            <div className="report-table-wrap report-table-tight">
+              <p className="eyebrow" style={{ marginBottom: 10 }}>
+                Logged in this period
+              </p>
+              <SimpleRows
+                rows={filteredExpenses
+                  .slice()
+                  .sort((a, b) => b.created_at.localeCompare(a.created_at))
+                  .map((ex) => ({
+                    id: ex.id,
+                    title: ex.category,
+                    meta: (ex.note || "—") + " · " + formatDate(ex.created_at),
+                    value: money.format(ex.amount)
+                  }))}
+              />
+            </div>
+          </div>
+        )}
 
-          <div className="table-panel">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">Losses</p>
-                <h3>Waste log</h3>
-              </div>
+        {reportTab === "losses" && (
+          <div className="report-table-wrap">
+            <div className="report-inline-summary" style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+              <span>
+                {filteredWaste.length} waste entr{filteredWaste.length === 1 ? "y" : "ies"} in this period
+              </span>
+              <strong>Total loss: {money.format(wasteLossInPeriod)}</strong>
             </div>
             <SimpleRows
-              rows={data.waste_entries.map((entry) => ({
+              rows={filteredWaste.map((entry) => ({
                 id: entry.id,
                 title: entry.item_name,
-                meta: entry.reason,
+                meta: `${entry.reason} · ${formatDate(entry.created_at)}`,
                 value: money.format(entry.cost_loss)
               }))}
             />
           </div>
-        </div>
+        )}
       </div>
     </section>
   );
@@ -1991,35 +2625,427 @@ function ExpenseForm({ onSubmit }: { onSubmit: (input: { category: string; amoun
   }
 
   return (
-    <form className="form-panel compact-form" onSubmit={submit}>
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">Cash flow</p>
-          <h3>Add Expense</h3>
-        </div>
+    <form className="expense-form-clean" onSubmit={submit}>
+      <div className="expense-form-row">
+        <label>
+          Category
+          <select value={category} onChange={(event) => setCategory(event.target.value)}>
+            <option>Rent</option>
+            <option>Salaries</option>
+            <option>Utilities</option>
+            <option>Packaging</option>
+            <option>Maintenance</option>
+          </select>
+        </label>
+        <label>
+          Amount (PKR)
+          <input
+            type="number"
+            min="0"
+            value={amount || ""}
+            onChange={(event) => setAmount(Number(event.target.value))}
+          />
+        </label>
       </div>
-      <label>
-        Category
-        <select value={category} onChange={(event) => setCategory(event.target.value)}>
-          <option>Rent</option>
-          <option>Salaries</option>
-          <option>Utilities</option>
-          <option>Packaging</option>
-          <option>Maintenance</option>
-        </select>
-      </label>
-      <label>
-        Amount
-        <input type="number" min="0" value={amount} onChange={(event) => setAmount(Number(event.target.value))} />
-      </label>
       <label>
         Note
         <input value={note} onChange={(event) => setNote(event.target.value)} placeholder="Optional" />
       </label>
-      <button className="secondary-action" disabled={busy || amount <= 0}>
-        {busy ? "Saving..." : "Record Expense"}
-      </button>
+      <div className="expense-form-actions">
+        <button className="primary-action" type="submit" disabled={busy || amount <= 0}>
+          {busy ? "Saving…" : "Record expense"}
+        </button>
+      </div>
     </form>
+  );
+}
+
+function ProfileView({
+  currentUser,
+  users,
+  onRefresh,
+  onNotice
+}: {
+  currentUser: User;
+  users: User[];
+  onRefresh: (hard?: boolean) => Promise<void>;
+  onNotice: (n: Notice) => void;
+}) {
+  const isAdmin = currentUser.role === "admin";
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [newPw2, setNewPw2] = useState("");
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwErr, setPwErr] = useState<string | null>(null);
+
+  const [staffUser, setStaffUser] = useState("");
+  const [staffDisplay, setStaffDisplay] = useState("");
+  const [staffPassword, setStaffPassword] = useState("");
+  const [staffRole, setStaffRole] = useState<"manager" | "salesman">("salesman");
+  const [staffBusy, setStaffBusy] = useState(false);
+  const [staffError, setStaffError] = useState<string | null>(null);
+
+  const [editingUser, setEditingUser] = useState<User | null>(null);
+  const [editDisplay, setEditDisplay] = useState("");
+  const [editRole, setEditRole] = useState<"manager" | "salesman">("salesman");
+  const [editPassword, setEditPassword] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
+  const [editErr, setEditErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (editingUser) {
+      setEditDisplay(editingUser.display_name);
+      setEditRole(editingUser.role === "manager" ? "manager" : "salesman");
+      setEditPassword("");
+      setEditErr(null);
+    }
+  }, [editingUser]);
+
+  async function submitPasswordChange(event: FormEvent) {
+    event.preventDefault();
+    setPwErr(null);
+    if (newPw !== newPw2) {
+      setPwErr("New password and confirmation do not match.");
+      return;
+    }
+    setPwBusy(true);
+    try {
+      await changeOwnPassword({
+        actor: actorFor(currentUser),
+        current_password: curPw,
+        new_password: newPw
+      });
+      setCurPw("");
+      setNewPw("");
+      setNewPw2("");
+      onNotice({ kind: "success", message: "Your password was updated." });
+    } catch (err) {
+      setPwErr(getErrorMessage(err));
+    } finally {
+      setPwBusy(false);
+    }
+  }
+
+  async function submitNewStaff(event: FormEvent) {
+    event.preventDefault();
+    if (!isAdmin) {
+      return;
+    }
+    setStaffError(null);
+    setStaffBusy(true);
+    try {
+      await createStaff({
+        actor: actorFor(currentUser),
+        username: staffUser.trim(),
+        display_name: staffDisplay.trim(),
+        password: staffPassword,
+        role: staffRole
+      });
+      setStaffUser("");
+      setStaffDisplay("");
+      setStaffPassword("");
+      setStaffRole("salesman");
+      await onRefresh();
+      onNotice({ kind: "success", message: "Staff account created. They can sign in with the username and password you set." });
+    } catch (err) {
+      setStaffError(getErrorMessage(err));
+    } finally {
+      setStaffBusy(false);
+    }
+  }
+
+  async function saveUserEdit(event: FormEvent) {
+    event.preventDefault();
+    if (!editingUser || !isAdmin) {
+      return;
+    }
+    setEditErr(null);
+    setEditBusy(true);
+    try {
+      await updateUser({
+        actor: actorFor(currentUser),
+        id: editingUser.id,
+        display_name: editDisplay.trim(),
+        ...(editingUser.role !== "admin" ? { role: editRole } : {}),
+        ...(editPassword.trim() ? { password: editPassword.trim() } : {})
+      });
+      setEditingUser(null);
+      await onRefresh();
+      onNotice({ kind: "success", message: "User updated." });
+    } catch (err) {
+      setEditErr(getErrorMessage(err));
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
+  async function tryDeactivateUser(u: User) {
+    if (u.id === currentUser.id) {
+      return;
+    }
+    if (
+      !window.confirm(
+        `Deactivate “${u.display_name}” (@${u.username})?\n\nThis action cannot be undone. They will no longer be able to sign in.`
+      )
+    ) {
+      return;
+    }
+    try {
+      await deactivateUser({ actor: actorFor(currentUser), id: u.id });
+      await onRefresh();
+      onNotice({ kind: "success", message: "User was deactivated." });
+    } catch (err) {
+      onNotice({ kind: "error", message: getErrorMessage(err) });
+    }
+  }
+
+  return (
+    <section className="profile-page">
+      <div className="table-panel">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Account</p>
+            <h3>Your sign-in</h3>
+          </div>
+          <UserCircle size={22} />
+        </div>
+        <p className="backup-lede">Signed in as <strong>{currentUser.display_name}</strong> — {roleLabels[currentUser.role]}. Update your own password any time; it only affects this device.</p>
+        <form className="form-panel" onSubmit={submitPasswordChange} style={{ maxWidth: 480 }}>
+          <div className="form-grid-two">
+            <label>
+              Current password
+              <input
+                type="password"
+                value={curPw}
+                onChange={(e) => setCurPw(e.target.value)}
+                autoComplete="current-password"
+                required
+              />
+            </label>
+            <label>
+              New password
+              <input
+                type="password"
+                value={newPw}
+                onChange={(e) => setNewPw(e.target.value)}
+                autoComplete="new-password"
+                minLength={4}
+                required
+              />
+            </label>
+          </div>
+          <label>
+            Confirm new password
+            <input
+              type="password"
+              value={newPw2}
+              onChange={(e) => setNewPw2(e.target.value)}
+              autoComplete="new-password"
+              minLength={4}
+              required
+            />
+          </label>
+          {pwErr && <div className="form-error">{pwErr}</div>}
+          <div className="form-actions">
+            <button className="primary-action" type="submit" disabled={pwBusy || !curPw || !newPw}>
+              {pwBusy ? "Saving…" : "Update my password"}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {isAdmin && (
+        <div className="table-panel" style={{ marginTop: "1.25rem" }}>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Business</p>
+              <h3>Bakery profile</h3>
+            </div>
+            <UserCircle size={20} />
+          </div>
+          <p className="backup-lede">Store and invoice display preferences for this installation. (Persistence to the database can be wired later.)</p>
+          <div className="settings-grid">
+            <label>
+              Bakery name
+              <input defaultValue="Yasir Bakery" />
+            </label>
+            <label>
+              Invoice footer
+              <input defaultValue="Thank you for shopping with us" />
+            </label>
+            <label>
+              Currency
+              <input defaultValue="PKR" />
+            </label>
+            <label>
+              Language
+              <select defaultValue="en">
+                <option value="en">English</option>
+                <option value="ur">Urdu</option>
+              </select>
+            </label>
+            <label>
+              Thermal printer width
+              <select defaultValue="80">
+                <option value="80">80mm</option>
+                <option value="58">58mm</option>
+                <option value="a4">A4</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
+
+      {isAdmin && (
+        <div className="table-panel" style={{ marginTop: "1.25rem" }}>
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Access</p>
+              <h3>Team &amp; staff</h3>
+            </div>
+            <UserCircle size={20} />
+          </div>
+          <p className="backup-lede">
+            Add, edit, or deactivate <strong>Manager</strong> or <strong>Salesman</strong> accounts. Usernames are stored in
+            lower case. You cannot demote the last active admin; you cannot remove your own account.
+          </p>
+          <div className="data-table" style={{ marginBottom: "1.25rem" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Display name</th>
+                  <th>Username</th>
+                  <th>Role</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => (
+                  <tr key={u.id}>
+                    <td>{u.display_name}</td>
+                    <td>
+                      <code style={{ fontSize: "0.9em" }}>{u.username}</code>
+                    </td>
+                    <td>{roleLabels[u.role as UserRole] ?? u.role}</td>
+                    <td>
+                      <div className="action-buttons">
+                        <button
+                          type="button"
+                          className="icon-button small"
+                          onClick={() => setEditingUser(u)}
+                          title="Edit user"
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-button small danger-icon"
+                          onClick={() => void tryDeactivateUser(u)}
+                          disabled={u.id === currentUser.id}
+                          title={u.id === currentUser.id ? "You cannot remove yourself" : "Deactivate user"}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <form className="form-panel" onSubmit={submitNewStaff} style={{ maxWidth: 480 }}>
+            <h4 className="eyebrow" style={{ marginTop: 0 }}>Add staff member</h4>
+            <label>
+              Username
+              <input
+                value={staffUser}
+                onChange={(e) => setStaffUser(e.target.value)}
+                autoComplete="off"
+                placeholder="e.g. ali_counter"
+                required
+              />
+            </label>
+            <label>
+              Display name
+              <input
+                value={staffDisplay}
+                onChange={(e) => setStaffDisplay(e.target.value)}
+                autoComplete="off"
+                placeholder="Shown on invoices and in the app"
+                required
+              />
+            </label>
+            <label>
+              Initial password
+              <input
+                type="password"
+                value={staffPassword}
+                onChange={(e) => setStaffPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder="At least 4 characters"
+                minLength={4}
+                required
+              />
+            </label>
+            <label>
+              Role
+              <select value={staffRole} onChange={(e) => setStaffRole(e.target.value as "manager" | "salesman")}>
+                <option value="manager">Manager</option>
+                <option value="salesman">Salesman</option>
+              </select>
+            </label>
+            {staffError && <div className="form-error">{staffError}</div>}
+            <div className="form-actions">
+              <button className="primary-action" type="submit" disabled={staffBusy || !staffUser.trim() || !staffDisplay.trim()}>
+                {staffBusy ? "Creating…" : "Create account"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingUser && (
+        <EditModal title="Edit user" onClose={() => setEditingUser(null)}>
+          <form className="form-panel" onSubmit={saveUserEdit}>
+            <p className="backup-lede" style={{ marginTop: 0 }}>Usernames cannot be changed. Set a new password only if you want to replace the old one.</p>
+            <label>
+              Display name
+              <input value={editDisplay} onChange={(e) => setEditDisplay(e.target.value)} required autoComplete="name" />
+            </label>
+            {editingUser.role !== "admin" ? (
+              <label>
+                Role
+                <select value={editRole} onChange={(e) => setEditRole(e.target.value as "manager" | "salesman")}>
+                  <option value="manager">Manager</option>
+                  <option value="salesman">Salesman</option>
+                </select>
+              </label>
+            ) : (
+              <p className="muted">This user is an admin. The admin role is fixed here; you can only change the display name or set a new password.</p>
+            )}
+            <label>
+              New password (optional)
+              <input
+                type="password"
+                value={editPassword}
+                onChange={(e) => setEditPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder="Leave blank to keep the current password"
+              />
+            </label>
+            {editErr && <div className="form-error">{editErr}</div>}
+            <div className="form-actions">
+              <button type="button" className="secondary-action" onClick={() => setEditingUser(null)}>
+                Cancel
+              </button>
+              <button className="primary-action" type="submit" disabled={editBusy || !editDisplay.trim()}>
+                {editBusy ? "Saving…" : "Save changes"}
+              </button>
+            </div>
+          </form>
+        </EditModal>
+      )}
+    </section>
   );
 }
 
@@ -2037,6 +3063,7 @@ function SettingsView({
   const [clientSecret, setClientSecret] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
 
   async function load() {
     setLoading(true);
@@ -2059,6 +3086,12 @@ function SettingsView({
   useEffect(() => {
     load();
   }, [actor.user_id, actor.role]);
+
+  useEffect(() => {
+    getVersion()
+      .then(setAppVersion)
+      .catch(() => setAppVersion(null));
+  }, []);
 
   async function onBackupNow() {
     setBusy("backup");
@@ -2179,6 +3212,24 @@ function SettingsView({
     }
   }
 
+  async function onCheckForUpdates() {
+    setBusy("appupdate");
+    try {
+      const update = await check();
+      if (update) {
+        await update.downloadAndInstall();
+        onNotice({ kind: "success", message: "Update installed. Relaunching…" });
+        await relaunch();
+      } else {
+        onNotice({ kind: "success", message: "You're on the latest version." });
+      }
+    } catch (error) {
+      onNotice({ kind: "error", message: getErrorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function onGoogleDisconnect() {
     if (!window.confirm("Disconnect Google and stop cloud backups? Local backups are unchanged.")) return;
     setBusy("gddisc");
@@ -2284,6 +3335,35 @@ function SettingsView({
             </table>
           </div>
         )}
+      </div>
+
+      <div className="table-panel">
+        <div className="section-heading">
+          <div>
+            <p className="eyebrow">Updates</p>
+            <h3>App version</h3>
+          </div>
+          <RefreshCw size={22} />
+        </div>
+        <p className="backup-lede">
+          New versions are published to GitHub. After an update is installed, the app will restart automatically.
+        </p>
+        {appVersion != null && (
+          <p className="backup-paths" style={{ marginTop: 0 }}>
+            <span className="eyebrow">Current version</span>
+            <code className="path-line">{appVersion}</code>
+          </p>
+        )}
+        <div className="backup-actions">
+          <button
+            type="button"
+            className="primary-action"
+            disabled={!!busy}
+            onClick={onCheckForUpdates}
+          >
+            {busy === "appupdate" ? "Checking…" : "Check for updates"}
+          </button>
+        </div>
       </div>
 
       <div className="table-panel">
@@ -2396,57 +3476,6 @@ function SettingsView({
             </label>
           </>
         )}
-      </div>
-
-      <div className="table-panel">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Business setup</p>
-            <h3>Bakery Profile</h3>
-          </div>
-        </div>
-        <div className="settings-grid">
-          <label>
-            Bakery name
-            <input defaultValue="Yasir Bakery" />
-          </label>
-          <label>
-            Invoice footer
-            <input defaultValue="Thank you for shopping with us" />
-          </label>
-          <label>
-            Currency
-            <input defaultValue="PKR" />
-          </label>
-          <label>
-            Language
-            <select defaultValue="en">
-              <option value="en">English</option>
-              <option value="ur">Urdu</option>
-            </select>
-          </label>
-          <label>
-            Thermal printer width
-            <select defaultValue="80">
-              <option value="80">80mm</option>
-              <option value="58">58mm</option>
-              <option value="a4">A4</option>
-            </select>
-          </label>
-        </div>
-      </div>
-
-      <div className="table-panel">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Next modules</p>
-            <h3>Roadmap</h3>
-          </div>
-        </div>
-        <div className="roadmap">
-          <span>Custom cake orders with advance tracking</span>
-          <span>Cloud sync and multi-branch reporting</span>
-        </div>
       </div>
     </section>
   );
@@ -2609,7 +3638,7 @@ function InvoiceDocument({ invoice }: { invoice: Sale }) {
         </thead>
         <tbody>
           {invoice.items.map((item) => (
-            <tr key={`${invoice.id}-${item.product_id}`}>
+            <tr key={`${invoice.id}-${item.product_id}-${item.product_variant_id ?? "legacy"}`}>
               <td>{item.product_name}</td>
               <td>{number.format(item.quantity)}</td>
               <td>{money.format(item.unit_price)}</td>
@@ -2672,7 +3701,7 @@ function SimpleRows({
   rows,
   onSelectRow
 }: {
-  rows: Array<{ id: string; title: string; meta: string; value: string }>;
+  rows: Array<{ id: string; title: string; meta: string; value: string; detail?: string }>;
   onSelectRow?: (id: string) => void;
 }) {
   if (rows.length === 0) return <div className="empty-state">No records yet.</div>;
@@ -2684,7 +3713,8 @@ function SimpleRows({
           <>
             <div>
               <strong>{row.title}</strong>
-              <span>{row.meta}</span>
+              <span className="simple-row-meta">{row.meta}</span>
+              {row.detail ? <span className="simple-row-detail">{row.detail}</span> : null}
             </div>
             <b>{row.value}</b>
           </>
@@ -2730,6 +3760,12 @@ function dateInputValue(date: Date) {
   return `${year}-${month}-${day}`;
 }
 
+function defaultCustomRangeStart() {
+  const d = new Date();
+  d.setDate(d.getDate() - 6);
+  return dateInputValue(d);
+}
+
 function startOfDay(date: Date) {
   const next = new Date(date);
   next.setHours(0, 0, 0, 0);
@@ -2742,21 +3778,51 @@ function endOfDay(date: Date) {
   return next;
 }
 
-function getReportBounds(range: ReportRange) {
+function getReportBounds(preset: DateRangePreset) {
   const now = new Date();
-  if (range === "week") {
-    const start = startOfDay(now);
+  if (preset === "today") {
+    return { start: startOfDay(now), end: endOfDay(now) };
+  }
+  if (preset === "yesterday") {
+    const d = new Date(now);
+    d.setDate(d.getDate() - 1);
+    return { start: startOfDay(d), end: endOfDay(d) };
+  }
+  if (preset === "week") {
+    const start = startOfDay(new Date());
     const day = start.getDay();
     const mondayOffset = day === 0 ? -6 : 1 - day;
     start.setDate(start.getDate() + mondayOffset);
     return { start, end: endOfDay(now) };
   }
-
-  if (range === "month") {
+  if (preset === "month") {
     return { start: new Date(now.getFullYear(), now.getMonth(), 1), end: endOfDay(now) };
   }
-
   return { start: startOfDay(now), end: endOfDay(now) };
+}
+
+function formatDateRangeLabel(
+  mode: DateRangeMode,
+  customStart: string,
+  customEnd: string
+): string {
+  if (mode === "custom" && customStart && customEnd) {
+    const a = new Date(`${customStart}T00:00:00`);
+    const b = new Date(`${customEnd}T00:00:00`);
+    return `${a.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })} – ${b.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`;
+  }
+  switch (mode) {
+    case "today":
+      return "Today";
+    case "yesterday":
+      return "Yesterday";
+    case "week":
+      return "This week";
+    case "month":
+      return "This month";
+    default:
+      return "Custom";
+  }
 }
 
 function getCustomReportBounds(startValue: string, endValue: string) {
@@ -2779,11 +3845,20 @@ function sumSalesInRange(sales: Sale[], start: Date, end: Date) {
     .reduce((sum, sale) => sum + sale.total, 0);
 }
 
-function roundQty(value: number, unitType: string) {
-  if (unitType === "g") {
-    return Math.max(1, Math.round(value));
-  }
-  return Math.max(0.001, Math.round(value * 1000) / 1000);
+function formatReportCustomer(sale: Sale) {
+  const n = sale.customer_name?.trim();
+  return n ? n : "Walk-in";
+}
+
+function formatReportSaleLineItems(sale: Sale) {
+  if (sale.items.length === 0) return "No line items";
+  return sale.items
+    .map((line) => `${line.product_name} × ${number.format(line.quantity)}`)
+    .join(" · ");
+}
+
+function roundQty(value: number, _unitType: string) {
+  return Math.max(1, Math.round(value));
 }
 
 function getErrorMessage(error: unknown) {

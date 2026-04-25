@@ -25,7 +25,7 @@ export interface LoginInput {
 export interface SaleInput {
   actor: ActorInput;
   items: Array<{
-    product_id: string;
+    product_variant_id: string;
     quantity: number;
     discount: number;
   }>;
@@ -39,6 +39,8 @@ export interface SaleInput {
 export interface ProductionInput {
   actor: ActorInput;
   product_id: string;
+  /** When omitted, output goes to the first active variant (by sort order). */
+  product_variant_id?: string;
   quantity: number;
   notes?: string;
 }
@@ -67,16 +69,23 @@ export interface ExpenseInput {
   note?: string;
 }
 
-export interface ProductInput {
-  actor: ActorInput;
-  name: string;
-  category: string;
-  unit_type: string;
+export interface ProductVariantInput {
+  id?: string;
+  weight?: number | null;
   price: number;
   cost: number;
   stock: number;
   low_stock: number;
   barcode?: string;
+  sort_order?: number;
+}
+
+export interface ProductInput {
+  actor: ActorInput;
+  name: string;
+  category: string;
+  unit_type: string;
+  variants: ProductVariantInput[];
 }
 
 export interface ProductUpdateInput extends ProductInput {
@@ -109,12 +118,62 @@ export function login(input: LoginInput): Promise<User> {
   return invoke("login", { input });
 }
 
+export interface CreateStaffInput {
+  actor: ActorInput;
+  username: string;
+  display_name: string;
+  password: string;
+  role: "manager" | "salesman";
+}
+
+export function createStaff(input: CreateStaffInput): Promise<User> {
+  return invoke("create_staff", { input });
+}
+
+export interface UpdateUserInput {
+  actor: ActorInput;
+  id: string;
+  display_name: string;
+  role?: "manager" | "salesman" | null;
+  password?: string | null;
+}
+
+export function updateUser(input: UpdateUserInput): Promise<User> {
+  return invoke("update_user", { input });
+}
+
+export function deactivateUser(input: { actor: ActorInput; id: string }): Promise<void> {
+  return invoke("deactivate_user", { input });
+}
+
+export interface ChangeOwnPasswordInput {
+  actor: ActorInput;
+  current_password: string;
+  new_password: string;
+}
+
+export function changeOwnPassword(input: ChangeOwnPasswordInput): Promise<void> {
+  return invoke("change_own_password", { input });
+}
+
 export function createProduct(input: ProductInput): Promise<Product> {
   return invoke("create_product", { input });
 }
 
 export function updateProduct(input: ProductUpdateInput): Promise<Product> {
   return invoke("update_product", { input });
+}
+
+export function setProductImage(input: {
+  actor: ActorInput;
+  product_id: string;
+  source_path: string;
+}): Promise<Product> {
+  return invoke("set_product_image", { input });
+}
+
+export function clearProductImage(input: { actor: ActorInput; id: string }): Promise<Product> {
+  return invoke("clear_product_image", { input });
 }
 
 export function deleteProduct(input: DeleteInput): Promise<void> {

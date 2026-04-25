@@ -2,8 +2,8 @@ mod google_drive;
 
 use parking_lot::Mutex;
 use rusqlite::backup::Backup;
-use rusqlite::OptionalExtension;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -13,11 +13,13 @@ use std::thread;
 use std::time::Duration;
 use tauri::Manager;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use url::Url;
 use uuid::Uuid;
 
 pub(crate) struct AppDb {
     db_path: PathBuf,
     backups_dir: PathBuf,
+    images_dir: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -30,18 +32,32 @@ struct User {
     active: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct Product {
+#[derive(Debug, Serialize, Clone)]
+struct ProductVariant {
     id: String,
-    name: String,
-    category: String,
-    unit_type: String,
+    product_id: String,
+    /// Physical amount for this option (product `unit_type`; for `unit`, grams per piece).
+    weight: Option<f64>,
     price: f64,
     cost: f64,
     stock: f64,
     low_stock: f64,
     barcode: Option<String>,
+    sort_order: i64,
     active: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct Product {
+    id: String,
+    name: String,
+    category: String,
+    unit_type: String,
+    /// Absolute path to a local image file (managed under app data).
+    image_path: Option<String>,
+    active: bool,
+    /// Weight/price options (e.g. 0.5 lb, 1 lb, 2 lb for one cake product).
+    variants: Vec<ProductVariant>,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +110,7 @@ struct Sale {
 #[derive(Debug, Serialize)]
 struct SaleLine {
     product_id: String,
+    product_variant_id: Option<String>,
     product_name: String,
     quantity: f64,
     unit_price: f64,
@@ -165,6 +182,40 @@ struct LoginInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct CreateStaffInput {
+    actor: ActorInput,
+    username: String,
+    display_name: String,
+    password: String,
+    /// `manager` or `salesman` (admin cannot be created here).
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateUserInput {
+    actor: ActorInput,
+    id: String,
+    display_name: String,
+    /// For staff accounts: `manager` or `salesman`. Omit to keep the current role. Ignored for admins.
+    role: Option<String>,
+    /// New password, or empty / omitted to leave unchanged.
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeactivateUserInput {
+    actor: ActorInput,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangeOwnPasswordInput {
+    actor: ActorInput,
+    current_password: String,
+    new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ActorInput {
     user_id: String,
     role: String,
@@ -177,7 +228,7 @@ struct AppDataInput {
 
 #[derive(Debug, Deserialize)]
 struct SaleInputItem {
-    product_id: String,
+    product_variant_id: String,
     quantity: f64,
     discount: f64,
 }
@@ -204,6 +255,8 @@ struct VoidSaleInput {
 struct ProductionInput {
     actor: ActorInput,
     product_id: String,
+    /// When omitted, stock is added to the first active variant (by sort order).
+    product_variant_id: Option<String>,
     quantity: f64,
     notes: Option<String>,
 }
@@ -236,16 +289,24 @@ struct ExpenseInput {
 }
 
 #[derive(Debug, Deserialize)]
-struct ProductInput {
-    actor: ActorInput,
-    name: String,
-    category: String,
-    unit_type: String,
+struct ProductVariantInput {
+    id: Option<String>,
+    weight: Option<f64>,
     price: f64,
     cost: f64,
     stock: f64,
     low_stock: f64,
     barcode: Option<String>,
+    sort_order: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProductInput {
+    actor: ActorInput,
+    name: String,
+    category: String,
+    unit_type: String,
+    variants: Vec<ProductVariantInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,11 +316,7 @@ struct ProductUpdateInput {
     name: String,
     category: String,
     unit_type: String,
-    price: f64,
-    cost: f64,
-    stock: f64,
-    low_stock: f64,
-    barcode: Option<String>,
+    variants: Vec<ProductVariantInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -287,6 +344,14 @@ struct RawMaterialUpdateInput {
 struct DeleteInput {
     actor: ActorInput,
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetProductImageInput {
+    actor: ActorInput,
+    product_id: String,
+    /// Absolute path to a file chosen in the file dialog (or dropped path).
+    source_path: String,
 }
 
 fn now() -> String {
@@ -348,13 +413,25 @@ fn normalize_non_negative(value: f64, label: &str) -> Result<f64, String> {
     Ok((value * 1000.0).round() / 1000.0)
 }
 
+fn normalize_optional_item_weight(v: Option<f64>) -> Result<Option<f64>, String> {
+    match v {
+        None => Ok(None),
+        Some(x) if !x.is_finite() => Err("Item weight must be a valid number".into()),
+        Some(x) if x < 0.0 => Err("Item weight cannot be negative".into()),
+        Some(x) if x <= f64::EPSILON => Ok(None),
+        Some(x) => Ok(Some((x * 1000.0).round() / 1000.0)),
+    }
+}
+
 impl AppDb {
     fn connect(app: &tauri::AppHandle) -> Result<Self, String> {
         let data_dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
         fs::create_dir_all(&data_dir).map_err(|err| err.to_string())?;
         let db_path = data_dir.join("bakery-pos.sqlite");
         let backups_dir = data_dir.join("backups");
+        let images_dir = data_dir.join("product_images");
         fs::create_dir_all(&backups_dir).map_err(|err| err.to_string())?;
+        fs::create_dir_all(&images_dir).map_err(|err| err.to_string())?;
         let conn = Connection::open(&db_path).map_err(|err| err.to_string())?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|err| err.to_string())?;
@@ -363,6 +440,7 @@ impl AppDb {
         Ok(Self {
             db_path,
             backups_dir,
+            images_dir,
             conn: Mutex::new(conn),
         })
     }
@@ -415,7 +493,9 @@ fn validate_sqlite_backup_file(path: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("Not a valid SQLite file: {e}"))?;
     conn.query_row("SELECT 1 FROM users LIMIT 1", [], |_| Ok(()))
-        .map_err(|_| "This file does not look like a Bakery POS database (no users).".to_string())?;
+        .map_err(|_| {
+            "This file does not look like a Bakery POS database (no users).".to_string()
+        })?;
     Ok(())
 }
 
@@ -442,7 +522,12 @@ fn prune_old_backups(dir: &Path, keep: usize) -> Result<(), String> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "sqlite"))
-        .filter_map(|p| p.metadata().ok().and_then(|m| m.modified().ok()).map(|t| (t, p)))
+        .filter_map(|p| {
+            p.metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| (t, p))
+        })
         .collect();
     files.sort_by_key(|(t, _)| *t);
     let to_remove = files.len().saturating_sub(keep);
@@ -489,12 +574,10 @@ fn maybe_run_auto_backup(db: &AppDb) -> Result<(), String> {
 
 fn system_time_rfc3339(t: std::time::SystemTime) -> String {
     let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    if let Some(offset) = OffsetDateTime::UNIX_EPOCH
-        .checked_add(time::Duration::new(
-            d.as_secs() as i64,
-            d.subsec_nanos() as i32,
-        ))
-    {
+    if let Some(offset) = OffsetDateTime::UNIX_EPOCH.checked_add(time::Duration::new(
+        d.as_secs() as i64,
+        d.subsec_nanos() as i32,
+    )) {
         return offset.format(&Rfc3339).unwrap_or_default();
     }
     String::new()
@@ -534,7 +617,10 @@ struct ExportBackupInput {
 }
 
 #[tauri::command]
-fn get_backup_paths(input: AppDataInput, db: tauri::State<AppDb>) -> Result<BackupPathsInfo, String> {
+fn get_backup_paths(
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<BackupPathsInfo, String> {
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
     drop(conn);
@@ -545,7 +631,10 @@ fn get_backup_paths(input: AppDataInput, db: tauri::State<AppDb>) -> Result<Back
 }
 
 #[tauri::command]
-fn create_backup_file(input: AppDataInput, db: tauri::State<AppDb>) -> Result<BackupCreatedInfo, String> {
+fn create_backup_file(
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<BackupCreatedInfo, String> {
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
     drop(conn);
@@ -562,7 +651,10 @@ fn create_backup_file(input: AppDataInput, db: tauri::State<AppDb>) -> Result<Ba
 }
 
 #[tauri::command]
-fn list_backup_files(input: AppDataInput, db: tauri::State<AppDb>) -> Result<Vec<BackupListItem>, String> {
+fn list_backup_files(
+    input: AppDataInput,
+    db: tauri::State<AppDb>,
+) -> Result<Vec<BackupListItem>, String> {
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
     drop(conn);
@@ -591,7 +683,10 @@ fn list_backup_files(input: AppDataInput, db: tauri::State<AppDb>) -> Result<Vec
 }
 
 #[tauri::command]
-fn export_backup_to_path(input: ExportBackupInput, db: tauri::State<AppDb>) -> Result<BackupCreatedInfo, String> {
+fn export_backup_to_path(
+    input: ExportBackupInput,
+    db: tauri::State<AppDb>,
+) -> Result<BackupCreatedInfo, String> {
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
     drop(conn);
@@ -690,7 +785,10 @@ struct GoogleOAuthCredsInput {
 }
 
 #[tauri::command]
-fn set_google_oauth_client(input: GoogleOAuthCredsInput, db: tauri::State<AppDb>) -> Result<(), String> {
+fn set_google_oauth_client(
+    input: GoogleOAuthCredsInput,
+    db: tauri::State<AppDb>,
+) -> Result<(), String> {
     {
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
@@ -715,7 +813,10 @@ struct GoogleDriveAutoInput {
 }
 
 #[tauri::command]
-fn set_google_drive_auto(input: GoogleDriveAutoInput, db: tauri::State<AppDb>) -> Result<(), String> {
+fn set_google_drive_auto(
+    input: GoogleDriveAutoInput,
+    db: tauri::State<AppDb>,
+) -> Result<(), String> {
     {
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
@@ -725,10 +826,7 @@ fn set_google_drive_auto(input: GoogleDriveAutoInput, db: tauri::State<AppDb>) -
 }
 
 #[tauri::command]
-fn google_drive_connect(
-    input: AppDataInput,
-    db: tauri::State<AppDb>,
-) -> Result<String, String> {
+fn google_drive_connect(input: AppDataInput, db: tauri::State<AppDb>) -> Result<String, String> {
     {
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
@@ -764,7 +862,10 @@ fn google_drive_backup_now(
 }
 
 #[tauri::command]
-fn restore_from_backup_path(input: RestorePathInput, db: tauri::State<AppDb>) -> Result<(), String> {
+fn restore_from_backup_path(
+    input: RestorePathInput,
+    db: tauri::State<AppDb>,
+) -> Result<(), String> {
     {
         let conn = db.conn.lock();
         require_roles(&conn, &input.actor, &["admin"])?;
@@ -921,11 +1022,45 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     ensure_column(conn, "sales", "voided_at", "TEXT")?;
     ensure_column(conn, "sales", "void_reason", "TEXT")?;
     ensure_column(conn, "sales", "voided_by", "TEXT")?;
-    ensure_column(conn, "raw_materials", "active", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_column(
+        conn,
+        "raw_materials",
+        "active",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(conn, "products", "image_path", "TEXT")?;
+    ensure_column(conn, "products", "item_weight", "REAL")?;
+    ensure_column(conn, "sale_items", "product_variant_id", "TEXT")?;
+    ensure_column(conn, "sale_items", "product_variant_label", "TEXT")?;
+
+    conn.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS product_variants (
+            id TEXT PRIMARY KEY,
+            product_id TEXT NOT NULL,
+            weight REAL,
+            price REAL NOT NULL,
+            cost REAL NOT NULL DEFAULT 0,
+            stock REAL NOT NULL DEFAULT 0,
+            low_stock REAL NOT NULL DEFAULT 0,
+            barcode TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            FOREIGN KEY(product_id) REFERENCES products(id)
+        )
+        "#,
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|err| err.to_string())?;
@@ -936,8 +1071,11 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
         .map_err(|err| err.to_string())?;
 
     if !columns.iter().any(|existing| existing == column) {
-        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])
-            .map_err(|err| err.to_string())?;
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|err| err.to_string())?;
     }
 
     Ok(())
@@ -1052,9 +1190,7 @@ fn seed(conn: &Connection) -> Result<(), String> {
                 (id, name, unit, cost_per_unit, stock, low_stock)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
             "#,
-            params![
-                material.0, material.1, material.2, material.3, material.4, material.5
-            ],
+            params![material.0, material.1, material.2, material.3, material.4, material.5],
         )
         .map_err(|err| err.to_string())?;
     }
@@ -1101,6 +1237,164 @@ fn seed(conn: &Connection) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     }
 
+    backfill_product_variants(conn)?;
+    Ok(())
+}
+
+fn product_variant_from_row(row: &rusqlite::Row) -> rusqlite::Result<ProductVariant> {
+    Ok(ProductVariant {
+        id: row.get(0)?,
+        product_id: row.get(1)?,
+        weight: row.get::<_, Option<f64>>(2)?,
+        price: row.get(3)?,
+        cost: row.get(4)?,
+        stock: row.get(5)?,
+        low_stock: row.get(6)?,
+        barcode: row.get::<_, Option<String>>(7)?,
+        sort_order: row.get::<_, i64>(8)?,
+        active: row.get::<_, i64>(9)? == 1,
+    })
+}
+
+fn list_variants_for_product(
+    conn: &Connection,
+    product_id: &str,
+    only_active: bool,
+) -> Result<Vec<ProductVariant>, String> {
+    let sql = if only_active {
+        "SELECT id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active FROM product_variants WHERE product_id = ?1 AND active = 1 ORDER BY sort_order, rowid"
+    } else {
+        "SELECT id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active FROM product_variants WHERE product_id = ?1 ORDER BY sort_order, rowid"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![product_id], product_variant_from_row)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
+
+fn load_product(
+    conn: &Connection,
+    product_id: &str,
+    variants_active_only: bool,
+) -> Result<Product, String> {
+    let (id, name, category, unit_type, image_path, active) = conn
+        .query_row(
+            "SELECT id, name, category, unit_type, image_path, active FROM products WHERE id = ?1 AND active = 1",
+            params![product_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)? == 1,
+                ))
+            },
+        )
+        .map_err(|_| "Product not found".to_string())?;
+    let variants = list_variants_for_product(conn, &id, variants_active_only)?;
+    Ok(Product {
+        id,
+        name,
+        category,
+        unit_type,
+        image_path,
+        active,
+        variants,
+    })
+}
+
+fn line_label_for_variant(unit_type: &str, weight: Option<f64>, product_name: &str) -> String {
+    let cap = weight_caption(unit_type, weight);
+    if cap.is_empty() {
+        return product_name.to_string();
+    }
+    format!("{product_name} — {cap}")
+}
+
+fn weight_caption(unit_type: &str, weight: Option<f64>) -> String {
+    let w = match weight {
+        Some(x) if x > 0.0 => x,
+        _ => return String::new(),
+    };
+    match unit_type {
+        "unit" | "g" => format!("{w:.0} g"),
+        "kg" => format!("{w} kg"),
+        "lb" => format!("{w} lb"),
+        o => format!("{w} {o}"),
+    }
+}
+
+fn find_variant_for_sale(
+    conn: &Connection,
+    variant_id: &str,
+) -> Result<(String, String, String, ProductVariant), String> {
+    let v: ProductVariant = conn
+        .query_row(
+            r#"
+            SELECT id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active
+            FROM product_variants
+            WHERE id = ?1 AND active = 1
+            "#,
+            params![variant_id],
+            product_variant_from_row,
+        )
+        .map_err(|_| "Product size/weight option not found or inactive".to_string())?;
+    let (pname, punit, pid): (String, String, String) = conn
+        .query_row(
+            "SELECT name, unit_type, id FROM products WHERE id = ?1 AND active = 1",
+            params![v.product_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|_| "Product not found".to_string())?;
+    debug_assert_eq!(pid, v.product_id);
+    Ok((pname, punit, v.product_id.clone(), v))
+}
+
+/// One-time: copy product row price/stock into `product_variants` when the table is empty.
+fn backfill_product_variants(conn: &Connection) -> Result<(), String> {
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM product_variants", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if count > 0 {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, item_weight, price, cost, stock, low_stock, barcode FROM products WHERE active = 1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for (product_id, weight, price, cost, stock, low_stock, barcode) in rows {
+        let vid = new_id();
+        conn.execute(
+            r#"
+            INSERT INTO product_variants
+                (id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1)
+            "#,
+            params![vid, product_id, weight, price, cost, stock, low_stock, barcode],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1159,73 +1453,277 @@ fn login(input: LoginInput, db: tauri::State<AppDb>) -> Result<User, String> {
 }
 
 #[tauri::command]
+fn create_staff(input: CreateStaffInput, db: tauri::State<AppDb>) -> Result<User, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+
+    let role = input.role.trim().to_lowercase();
+    if role != "manager" && role != "salesman" {
+        return Err("Staff role must be manager or salesman".into());
+    }
+
+    let username = input.username.trim().to_lowercase();
+    if username.is_empty() {
+        return Err("Username is required".into());
+    }
+    if input.password.is_empty() {
+        return Err("Password is required".into());
+    }
+    if input.password.len() < 4 {
+        return Err("Password must be at least 4 characters".into());
+    }
+    let display_name = normalize_text(input.display_name, "Display name")?;
+
+    let existing: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM users WHERE lower(username) = ?1",
+            params![username],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if existing > 0 {
+        return Err("That username is already in use".into());
+    }
+
+    let id = new_id();
+    let hash = password_hash(&input.password);
+    conn.execute(
+        r#"
+        INSERT INTO users (id, username, display_name, role, password_hash, active)
+        VALUES (?1, ?2, ?3, ?4, ?5, 1)
+        "#,
+        params![id, username, display_name, role, hash],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.query_row(
+        r#"
+        SELECT id, username, display_name, role, active
+        FROM users
+        WHERE id = ?1
+        "#,
+        params![id],
+        user_from_row,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_user(input: UpdateUserInput, db: tauri::State<AppDb>) -> Result<User, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+
+    let id = normalize_text(input.id, "User id")?;
+    let display_name = normalize_text(input.display_name, "Display name")?;
+
+    let target: User = conn
+        .query_row(
+            "SELECT id, username, display_name, role, active FROM users WHERE id = ?1 AND active = 1",
+            params![id],
+            user_from_row,
+        )
+        .map_err(|_| "User not found or inactive".to_string())?;
+
+    let new_role = if target.role == "admin" {
+        if let Some(ref r) = input.role {
+            let rr = r.trim().to_lowercase();
+            if !rr.is_empty() && rr != "admin" {
+                return Err(
+                    "An admin’s role cannot be changed here. Create a second admin first if you need to transfer access."
+                        .into(),
+                );
+            }
+        }
+        "admin".to_string()
+    } else if let Some(ref r) = input.role {
+        let rr = r.trim().to_lowercase();
+        if rr.is_empty() {
+            target.role.clone()
+        } else if rr == "manager" || rr == "salesman" {
+            rr
+        } else {
+            return Err("Role must be manager or salesman for staff accounts".into());
+        }
+    } else {
+        target.role.clone()
+    };
+
+    let new_pw: Option<String> = input
+        .password
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref pw) = new_pw {
+        if pw.len() < 4 {
+            return Err("Password must be at least 4 characters".into());
+        }
+        conn.execute(
+            "UPDATE users SET display_name = ?1, role = ?2, password_hash = ?3 WHERE id = ?4",
+            params![display_name, new_role, password_hash(pw), id],
+        )
+        .map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "UPDATE users SET display_name = ?1, role = ?2 WHERE id = ?3",
+            params![display_name, new_role, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    conn.query_row(
+        r#"
+        SELECT id, username, display_name, role, active
+        FROM users
+        WHERE id = ?1
+        "#,
+        params![id],
+        user_from_row,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn deactivate_user(input: DeactivateUserInput, db: tauri::State<AppDb>) -> Result<(), String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    let id = normalize_text(input.id, "User id")?;
+    if id == input.actor.user_id {
+        return Err("You cannot deactivate your own account".into());
+    }
+
+    let target_role: String = conn
+        .query_row(
+            "SELECT role FROM users WHERE id = ?1 AND active = 1",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "User not found or already inactive".to_string())?;
+    if target_role == "admin" {
+        let admin_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE active = 1 AND role = 'admin'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if admin_count <= 1 {
+            return Err("Cannot remove the only active admin".into());
+        }
+    }
+
+    let n = conn
+        .execute(
+            "UPDATE users SET active = 0 WHERE id = ?1 AND active = 1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("User not found".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn change_own_password(
+    input: ChangeOwnPasswordInput,
+    db: tauri::State<AppDb>,
+) -> Result<(), String> {
+    let conn = db.conn.lock();
+    let user = require_roles(&conn, &input.actor, &["admin", "manager", "salesman"])?;
+    if user.id != input.actor.user_id {
+        return Err("Session mismatch. Please sign in again.".into());
+    }
+    if input.new_password.len() < 4 {
+        return Err("New password must be at least 4 characters".into());
+    }
+    if input.new_password == input.current_password {
+        return Err("New password must be different from the current one".into());
+    }
+    let ok: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM users WHERE id = ?1 AND password_hash = ?2 AND active = 1",
+            params![user.id, password_hash(&input.current_password)],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if ok == 0 {
+        return Err("Current password is incorrect".into());
+    }
+    conn.execute(
+        "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+        params![password_hash(&input.new_password), user.id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
 fn create_product(input: ProductInput, db: tauri::State<AppDb>) -> Result<Product, String> {
     let mut conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
 
+    if input.variants.is_empty() {
+        return Err("Add at least one size/weight option (variant) for this product".into());
+    }
+
     let name = normalize_text(input.name, "Product name")?;
     let category = normalize_text(input.category, "Category")?;
     let unit_type = normalize_text(input.unit_type, "Unit type")?;
-    let price = normalize_qty(input.price, "Price")?;
-    let cost = input.cost.max(0.0);
-    let stock = input.stock.max(0.0);
-    let low_stock = input.low_stock.max(0.0);
-    let barcode = input.barcode.and_then(|value| {
-        let trimmed = value.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    });
-    let product = Product {
-        id: new_id(),
-        name,
-        category,
-        unit_type,
-        price,
-        cost,
-        stock,
-        low_stock,
-        barcode,
-        active: true,
-    };
+    let product_id = new_id();
+    let now_ts = now();
 
     let tx = conn.transaction().map_err(|err| err.to_string())?;
     tx.execute(
         r#"
         INSERT INTO products
-            (id, name, category, unit_type, price, cost, stock, low_stock, barcode, active)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+            (id, name, category, unit_type, price, cost, stock, low_stock, barcode, image_path, item_weight, active)
+        VALUES (?1, ?2, ?3, ?4, 0, 0, 0, 0, NULL, NULL, NULL, 1)
         "#,
-        params![
-            product.id,
-            product.name,
-            product.category,
-            product.unit_type,
-            product.price,
-            product.cost,
-            product.stock,
-            product.low_stock,
-            product.barcode
-        ],
+        params![product_id, name, category, unit_type],
     )
     .map_err(|err| err.to_string())?;
 
-    if stock > 0.0 {
+    for (i, v) in input.variants.iter().enumerate() {
+        let price = normalize_qty(v.price, "Variant price")?;
+        let cost = normalize_non_negative(v.cost, "Variant cost")?;
+        let stock = normalize_non_negative(v.stock, "Variant stock")?;
+        let low_stock = normalize_non_negative(v.low_stock, "Variant low stock")?;
+        let weight = normalize_optional_item_weight(v.weight)?;
+        let barcode = v.barcode.as_ref().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let sort_order = v.sort_order.unwrap_or(i as i32) as i64;
+        let vid = new_id();
         tx.execute(
             r#"
-            INSERT INTO inventory_movements
-                (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
-            VALUES (?1, 'product', ?2, 'in', ?3, 'new product opening stock', NULL, ?4)
+            INSERT INTO product_variants
+                (id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
             "#,
-            params![new_id(), product.id, stock, now()],
+            params![vid, product_id, weight, price, cost, stock, low_stock, barcode, sort_order],
         )
         .map_err(|err| err.to_string())?;
+
+        if stock > 0.0 {
+            tx.execute(
+                r#"
+                INSERT INTO inventory_movements
+                    (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                VALUES (?1, 'product_variant', ?2, 'in', ?3, 'new product opening stock', NULL, ?4)
+                "#,
+                params![new_id(), vid, stock, now_ts],
+            )
+            .map_err(|err| err.to_string())?;
+        }
     }
 
     tx.commit().map_err(|err| err.to_string())?;
-    Ok(product)
+    load_product(&conn, &product_id, true)
 }
 
 #[tauri::command]
@@ -1233,97 +1731,238 @@ fn update_product(input: ProductUpdateInput, db: tauri::State<AppDb>) -> Result<
     let mut conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
 
-    let product = Product {
-        id: normalize_text(input.id, "Product id")?,
-        name: normalize_text(input.name, "Product name")?,
-        category: normalize_text(input.category, "Category")?,
-        unit_type: normalize_text(input.unit_type, "Unit type")?,
-        price: normalize_qty(input.price, "Price")?,
-        cost: normalize_non_negative(input.cost, "Cost")?,
-        stock: normalize_non_negative(input.stock, "Stock")?,
-        low_stock: normalize_non_negative(input.low_stock, "Low stock alert")?,
-        barcode: input.barcode.and_then(|value| {
-            let trimmed = value.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        }),
-        active: true,
-    };
-
-    let tx = conn.transaction().map_err(|err| err.to_string())?;
-    let previous_stock: f64 = tx
-        .query_row(
-            "SELECT stock FROM products WHERE id = ?1 AND active = 1",
-            params![product.id],
-            |row| row.get(0),
-        )
-        .map_err(|_| "Product not found".to_string())?;
-
-    tx.execute(
-        r#"
-        UPDATE products
-        SET name = ?1, category = ?2, unit_type = ?3, price = ?4, cost = ?5,
-            stock = ?6, low_stock = ?7, barcode = ?8
-        WHERE id = ?9 AND active = 1
-        "#,
-        params![
-            product.name,
-            product.category,
-            product.unit_type,
-            product.price,
-            product.cost,
-            product.stock,
-            product.low_stock,
-            product.barcode,
-            product.id
-        ],
-    )
-    .map_err(|err| err.to_string())?;
-
-    let delta = product.stock - previous_stock;
-    if delta.abs() > f64::EPSILON {
-        tx.execute(
-            r#"
-            INSERT INTO inventory_movements
-                (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
-            VALUES (?1, 'product', ?2, ?3, ?4, 'product edit stock adjustment', NULL, ?5)
-            "#,
-            params![
-                new_id(),
-                product.id,
-                if delta > 0.0 { "in" } else { "out" },
-                delta.abs(),
-                now()
-            ],
-        )
-        .map_err(|err| err.to_string())?;
+    if input.variants.is_empty() {
+        return Err("Keep at least one size/weight option for this product".into());
     }
 
-    tx.commit().map_err(|err| err.to_string())?;
-    Ok(product)
+    let id = normalize_text(input.id, "Product id")?;
+    let name = normalize_text(input.name, "Product name")?;
+    let category = normalize_text(input.category, "Category")?;
+    let unit_type = normalize_text(input.unit_type, "Unit type")?;
+    let now_ts = now();
+
+    let tx = conn.transaction().map_err(|err| err.to_string())?;
+    let changed = tx
+        .execute(
+            "UPDATE products SET name = ?1, category = ?2, unit_type = ?3 WHERE id = ?4 AND active = 1",
+            params![name, category, unit_type, id],
+        )
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("Product not found".into());
+    }
+
+    let before = list_variants_for_product(&tx, &id, false)?;
+    let before_stock: std::collections::HashMap<String, f64> =
+        before.iter().map(|v| (v.id.clone(), v.stock)).collect();
+
+    let mut keep_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (i, v) in input.variants.iter().enumerate() {
+        let price = normalize_qty(v.price, "Variant price")?;
+        let cost = normalize_non_negative(v.cost, "Variant cost")?;
+        let stock = normalize_non_negative(v.stock, "Variant stock")?;
+        let low_stock = normalize_non_negative(v.low_stock, "Variant low stock")?;
+        let weight = normalize_optional_item_weight(v.weight)?;
+        let barcode = v.barcode.as_ref().and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+        let sort_order = v.sort_order.unwrap_or(i as i32) as i64;
+
+        if let Some(ref vid) = v.id {
+            let vid = normalize_text(vid.clone(), "Variant id")?;
+            if before.iter().any(|b| b.id == vid) {
+                tx.execute(
+                    r#"
+                    UPDATE product_variants
+                    SET weight = ?1, price = ?2, cost = ?3, stock = ?4, low_stock = ?5,
+                        barcode = ?6, sort_order = ?7, active = 1
+                    WHERE id = ?8 AND product_id = ?9
+                    "#,
+                    params![weight, price, cost, stock, low_stock, barcode, sort_order, vid, id],
+                )
+                .map_err(|e| e.to_string())?;
+
+                if let Some(prev) = before_stock.get(&vid) {
+                    let delta = stock - *prev;
+                    if delta.abs() > f64::EPSILON {
+                        tx.execute(
+                            r#"
+                            INSERT INTO inventory_movements
+                                (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                            VALUES (?1, 'product_variant', ?2, ?3, ?4, 'product edit stock adjustment', NULL, ?5)
+                            "#,
+                            params![
+                                new_id(),
+                                &vid,
+                                if delta > 0.0 { "in" } else { "out" },
+                                delta.abs(),
+                                now_ts
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                keep_ids.insert(vid);
+                continue;
+            }
+        }
+        let nvid = new_id();
+        tx.execute(
+            r#"
+            INSERT INTO product_variants
+                (id, product_id, weight, price, cost, stock, low_stock, barcode, sort_order, active)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+            "#,
+            params![nvid, id, weight, price, cost, stock, low_stock, barcode, sort_order],
+        )
+        .map_err(|e| e.to_string())?;
+        if stock > 0.0 {
+            tx.execute(
+                r#"
+                INSERT INTO inventory_movements
+                    (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                VALUES (?1, 'product_variant', ?2, 'in', ?3, 'new variant opening stock', NULL, ?4)
+                "#,
+                params![new_id(), nvid, stock, now_ts],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    for v in &before {
+        if !keep_ids.contains(&v.id) {
+            tx.execute(
+                "UPDATE product_variants SET active = 0 WHERE id = ?1 AND product_id = ?2",
+                params![v.id, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    load_product(&conn, &id, true)
+}
+
+/// Resolves a path from the file dialog: plain path, or `file://` URL (some platforms).
+fn path_from_user_file_input(src: &str) -> Result<PathBuf, String> {
+    let t = src.trim();
+    if t.is_empty() {
+        return Err("Image path is required".into());
+    }
+    if t.len() >= 5 && t.as_bytes()[0..5].eq_ignore_ascii_case(b"file:") {
+        let u = Url::parse(t).map_err(|e| e.to_string())?;
+        u.to_file_path()
+            .map_err(|_| "Could not resolve file URL to a local path".into())
+    } else {
+        Ok(PathBuf::from(t))
+    }
+}
+
+fn product_image_extension(src: &Path) -> String {
+    const ALLOWED: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp"];
+    src.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .filter(|e| ALLOWED.iter().any(|a| *a == e.as_str()))
+        .unwrap_or_else(|| "jpg".to_string())
+}
+
+#[tauri::command]
+fn set_product_image(
+    input: SetProductImageInput,
+    db: tauri::State<AppDb>,
+) -> Result<Product, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    let product_id = normalize_text(input.product_id, "Product id")?;
+    let src = path_from_user_file_input(&input.source_path)?;
+    if !src.is_file() {
+        return Err("Could not read the image file.".into());
+    }
+    let previous = get_product_for_update(&conn, &product_id)?;
+    let ext = product_image_extension(&src);
+    let dest = db.images_dir.join(format!("{product_id}.{ext}"));
+    fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+    // Store a normal path string (avoid `\\?\` extended paths from canonicalize — they break asset protocol scope).
+    let abs: String = dest.to_string_lossy().into_owned();
+    let rows = conn
+        .execute(
+            "UPDATE products SET image_path = ?1 WHERE id = ?2 AND active = 1",
+            params![&abs, product_id],
+        )
+        .map_err(|e| e.to_string())?;
+    if rows == 0 {
+        let _ = fs::remove_file(&dest);
+        return Err("Product not found".into());
+    }
+    if let Some(old) = previous.image_path {
+        if old != abs {
+            let old_path = Path::new(&old);
+            if old_path.is_file() {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+    }
+    get_product_for_update(&conn, &product_id)
+}
+
+#[tauri::command]
+fn clear_product_image(input: DeleteInput, db: tauri::State<AppDb>) -> Result<Product, String> {
+    let conn = db.conn.lock();
+    require_roles(&conn, &input.actor, &["admin"])?;
+    let id = normalize_text(input.id, "Product id")?;
+    let previous = get_product_for_update(&conn, &id)?;
+    conn.execute(
+        "UPDATE products SET image_path = NULL WHERE id = ?1 AND active = 1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(path) = previous.image_path {
+        if Path::new(&path).is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    get_product_for_update(&conn, &id)
 }
 
 #[tauri::command]
 fn delete_product(input: DeleteInput, db: tauri::State<AppDb>) -> Result<(), String> {
     let conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin"])?;
+    let id = normalize_text(input.id, "Product id")?;
+    let image = get_product_for_update(&conn, &id)?.image_path;
+    conn.execute(
+        "UPDATE product_variants SET active = 0 WHERE product_id = ?1",
+        params![&id],
+    )
+    .map_err(|err| err.to_string())?;
     let changed = conn
         .execute(
             "UPDATE products SET active = 0 WHERE id = ?1 AND active = 1",
-            params![input.id],
+            params![id],
         )
         .map_err(|err| err.to_string())?;
     if changed == 0 {
         return Err("Product not found".into());
     }
+    if let Some(path) = image {
+        if Path::new(&path).is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok(())
 }
 
 #[tauri::command]
-fn create_raw_material(input: RawMaterialInput, db: tauri::State<AppDb>) -> Result<RawMaterial, String> {
+fn create_raw_material(
+    input: RawMaterialInput,
+    db: tauri::State<AppDb>,
+) -> Result<RawMaterial, String> {
     let mut conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin", "manager"])?;
 
@@ -1474,19 +2113,28 @@ fn create_sale(input: SaleInput, db: tauri::State<AppDb>) -> Result<Sale, String
 
     for item in input.items {
         let quantity = normalize_qty(item.quantity, "Sale quantity")?;
-        let product = get_product_for_update(&tx, &item.product_id)?;
-        if product.stock + f64::EPSILON < quantity {
+        let (pname, punit, product_id, variant) =
+            find_variant_for_sale(&*tx, &item.product_variant_id)?;
+        if variant.stock + f64::EPSILON < quantity {
             return Err(format!(
-                "Not enough stock for {}. Available: {} {}",
-                product.name, product.stock, product.unit_type
+                "Not enough stock for {}. Available: {} in this size",
+                pname, variant.stock
             ));
         }
-
         let line_discount = item.discount.max(0.0);
-        let gross = product.price * quantity;
+        let gross = variant.price * quantity;
         let line_total = (gross - line_discount).max(0.0);
         subtotal += line_total;
-        line_drafts.push((product, quantity, line_discount, line_total));
+        let display_name = line_label_for_variant(&punit, variant.weight, &pname);
+        line_drafts.push((
+            variant,
+            product_id,
+            punit,
+            display_name,
+            quantity,
+            line_discount,
+            line_total,
+        ));
     }
 
     let total = (subtotal - discount).max(0.0);
@@ -1511,26 +2159,31 @@ fn create_sale(input: SaleInput, db: tauri::State<AppDb>) -> Result<Sale, String
     )
     .map_err(|err| err.to_string())?;
 
-    for (product, quantity, line_discount, line_total) in line_drafts {
+    for (variant, product_id, punit, display_name, quantity, line_discount, line_total) in
+        line_drafts
+    {
+        let vlabel = weight_caption(&punit, variant.weight);
         tx.execute(
-            "UPDATE products SET stock = stock - ?1 WHERE id = ?2",
-            params![quantity, product.id],
+            "UPDATE product_variants SET stock = stock - ?1 WHERE id = ?2",
+            params![quantity, variant.id],
         )
         .map_err(|err| err.to_string())?;
 
         tx.execute(
             r#"
             INSERT INTO sale_items
-                (id, sale_id, product_id, product_name, quantity, unit_price, discount, line_total)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                (id, sale_id, product_id, product_variant_id, product_variant_label, product_name, quantity, unit_price, discount, line_total)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             "#,
             params![
                 new_id(),
                 sale_id,
-                product.id,
-                product.name,
+                product_id,
+                variant.id,
+                vlabel,
+                display_name,
                 quantity,
-                product.price,
+                variant.price,
                 line_discount,
                 line_total
             ],
@@ -1541,17 +2194,18 @@ fn create_sale(input: SaleInput, db: tauri::State<AppDb>) -> Result<Sale, String
             r#"
             INSERT INTO inventory_movements
                 (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
-            VALUES (?1, 'product', ?2, 'out', ?3, 'sale', ?4, ?5)
+            VALUES (?1, 'product_variant', ?2, 'out', ?3, 'sale', ?4, ?5)
             "#,
-            params![new_id(), product.id, quantity, sale_id, created_at],
+            params![new_id(), variant.id, quantity, sale_id, created_at],
         )
         .map_err(|err| err.to_string())?;
 
         sale_lines.push(SaleLine {
-            product_id: product.id,
-            product_name: product.name,
+            product_id,
+            product_variant_id: Some(variant.id),
+            product_name: display_name,
             quantity,
-            unit_price: product.price,
+            unit_price: variant.price,
             discount: line_discount,
             line_total,
         });
@@ -1607,13 +2261,19 @@ fn void_sale(input: VoidSaleInput, db: tauri::State<AppDb>) -> Result<Sale, Stri
         if voided.is_some() {
             return Err("This invoice is already voided".into());
         }
-        let lines: Vec<(String, f64)> = {
+        let lines: Vec<(String, Option<String>, f64)> = {
             let mut stmt = tx
-                .prepare("SELECT product_id, quantity FROM sale_items WHERE sale_id = ?1")
+                .prepare(
+                    "SELECT product_id, product_variant_id, quantity FROM sale_items WHERE sale_id = ?1",
+                )
                 .map_err(|e| e.to_string())?;
-            let v: Vec<(String, f64)> = stmt
+            let v: Vec<(String, Option<String>, f64)> = stmt
                 .query_map(params![input.sale_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, f64>(2)?,
+                    ))
                 })
                 .map_err(|e| e.to_string())?
                 .collect::<Result<_, _>>()
@@ -1623,27 +2283,54 @@ fn void_sale(input: VoidSaleInput, db: tauri::State<AppDb>) -> Result<Sale, Stri
         if lines.is_empty() {
             return Err("Invoice has no line items".into());
         }
-        for (product_id, quantity) in &lines {
-            let changed = tx
-                .execute(
-                    "UPDATE products SET stock = stock + ?1 WHERE id = ?2",
-                    params![quantity, product_id],
+        for (product_id, product_variant_id, quantity) in &lines {
+            if let Some(vid) = product_variant_id
+                .as_ref()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                let changed = tx
+                    .execute(
+                        "UPDATE product_variants SET stock = stock + ?1 WHERE id = ?2",
+                        params![quantity, vid],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed == 0 {
+                    return Err(format!(
+                        "Product variant {vid} is missing; cannot void this invoice safely"
+                    ));
+                }
+                tx.execute(
+                    r#"
+                    INSERT INTO inventory_movements
+                        (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                    VALUES (?1, 'product_variant', ?2, 'in', ?3, 'invoice void', ?4, ?5)
+                    "#,
+                    params![new_id(), vid, quantity, input.sale_id, void_at],
                 )
                 .map_err(|e| e.to_string())?;
-            if changed == 0 {
-                return Err(format!(
-                    "Product {product_id} is missing; cannot void this invoice safely"
-                ));
+            } else {
+                let changed = tx
+                    .execute(
+                        "UPDATE products SET stock = stock + ?1 WHERE id = ?2",
+                        params![quantity, product_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed == 0 {
+                    return Err(format!(
+                        "Product {product_id} is missing; cannot void this invoice safely"
+                    ));
+                }
+                tx.execute(
+                    r#"
+                    INSERT INTO inventory_movements
+                        (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
+                    VALUES (?1, 'product', ?2, 'in', ?3, 'invoice void', ?4, ?5)
+                    "#,
+                    params![new_id(), product_id, quantity, input.sale_id, void_at],
+                )
+                .map_err(|e| e.to_string())?;
             }
-            tx.execute(
-                r#"
-                INSERT INTO inventory_movements
-                    (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
-                VALUES (?1, 'product', ?2, 'in', ?3, 'invoice void', ?4, ?5)
-                "#,
-                params![new_id(), product_id, quantity, input.sale_id, void_at],
-            )
-            .map_err(|e| e.to_string())?;
         }
         let n = tx
             .execute(
@@ -1713,7 +2400,10 @@ fn load_sale_by_id(conn: &Connection, sale_id: &str) -> Result<Sale, String> {
 }
 
 #[tauri::command]
-fn produce_batch(input: ProductionInput, db: tauri::State<AppDb>) -> Result<ProductionBatch, String> {
+fn produce_batch(
+    input: ProductionInput,
+    db: tauri::State<AppDb>,
+) -> Result<ProductionBatch, String> {
     let quantity = normalize_qty(input.quantity, "Production quantity")?;
     let mut conn = db.conn.lock();
     require_roles(&conn, &input.actor, &["admin", "manager"])?;
@@ -1732,6 +2422,28 @@ fn produce_batch(input: ProductionInput, db: tauri::State<AppDb>) -> Result<Prod
     let created_at = now();
     let batch_id = new_id();
 
+    let variant_id: String = if let Some(ref v) = input.product_variant_id {
+        let x = normalize_text(v.clone(), "Product variant id")?;
+        let pid: String = tx
+            .query_row(
+                "SELECT product_id FROM product_variants WHERE id = ?1 AND active = 1",
+                params![x],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Product size/weight not found or inactive".to_string())?;
+        if pid != input.product_id {
+            return Err("That size/weight does not belong to the selected product".into());
+        }
+        x
+    } else {
+        tx.query_row(
+            "SELECT id FROM product_variants WHERE product_id = ?1 AND active = 1 ORDER BY sort_order, rowid LIMIT 1",
+            params![input.product_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| "No active size/weight for this product — add variants in admin".to_string())?
+    };
+
     for ingredient in recipe.ingredients {
         let required_qty = normalize_qty(ingredient.quantity * multiplier, "Recipe quantity")?;
         let current_stock: f64 = tx
@@ -1745,7 +2457,11 @@ fn produce_batch(input: ProductionInput, db: tauri::State<AppDb>) -> Result<Prod
         if current_stock + f64::EPSILON < required_qty {
             return Err(format!(
                 "Not enough {}. Required: {} {}, available: {} {}",
-                ingredient.material_name, required_qty, ingredient.unit, current_stock, ingredient.unit
+                ingredient.material_name,
+                required_qty,
+                ingredient.unit,
+                current_stock,
+                ingredient.unit
             ));
         }
 
@@ -1761,14 +2477,25 @@ fn produce_batch(input: ProductionInput, db: tauri::State<AppDb>) -> Result<Prod
                 (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
             VALUES (?1, 'raw_material', ?2, 'out', ?3, 'production', ?4, ?5)
             "#,
-            params![new_id(), ingredient.material_id, required_qty, batch_id, created_at],
+            params![
+                new_id(),
+                ingredient.material_id,
+                required_qty,
+                batch_id,
+                created_at
+            ],
         )
         .map_err(|err| err.to_string())?;
     }
 
+    let unit_cost = if quantity > 0.0 {
+        total_cost / quantity
+    } else {
+        0.0
+    };
     tx.execute(
-        "UPDATE products SET stock = stock + ?1, cost = ?2 WHERE id = ?3",
-        params![quantity, total_cost / quantity, input.product_id],
+        "UPDATE product_variants SET stock = stock + ?1, cost = ?2 WHERE id = ?3",
+        params![quantity, unit_cost, variant_id],
     )
     .map_err(|err| err.to_string())?;
     tx.execute(
@@ -1791,9 +2518,9 @@ fn produce_batch(input: ProductionInput, db: tauri::State<AppDb>) -> Result<Prod
         r#"
         INSERT INTO inventory_movements
             (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
-        VALUES (?1, 'product', ?2, 'in', ?3, 'production', ?4, ?5)
+        VALUES (?1, 'product_variant', ?2, 'in', ?3, 'production', ?4, ?5)
         "#,
-        params![new_id(), input.product_id, quantity, batch_id, created_at],
+        params![new_id(), variant_id, quantity, batch_id, created_at],
     )
     .map_err(|err| err.to_string())?;
 
@@ -1836,27 +2563,45 @@ fn record_stock_in(input: StockInInput, db: tauri::State<AppDb>) -> Result<(), S
                 .map_err(|err| err.to_string())?;
             }
         }
-        "product" => {
-            tx.execute(
-                "UPDATE products SET stock = stock + ?1 WHERE id = ?2 AND active = 1",
-                params![quantity, input.item_id],
-            )
-            .map_err(|err| err.to_string())?;
+        "product" | "product_variant" => {
+            let affected = tx
+                .execute(
+                    "UPDATE product_variants SET stock = stock + ?1 WHERE id = ?2 AND active = 1",
+                    params![quantity, input.item_id],
+                )
+                .map_err(|err| err.to_string())?;
+            if affected == 0 {
+                return Err("Product size/weight (variant) not found or inactive".into());
+            }
         }
-        _ => return Err("Stock item type must be product or raw_material".into()),
+        _ => {
+            return Err("Stock item type must be raw_material, product, or product_variant".into())
+        }
     };
 
-    if tx.changes() == 0 {
+    if item_type == "raw_material" && tx.changes() == 0 {
         return Err("Stock item not found".into());
     }
 
+    let mov_item_type = if item_type == "raw_material" {
+        "raw_material"
+    } else {
+        "product_variant"
+    };
     tx.execute(
         r#"
         INSERT INTO inventory_movements
             (id, item_type, item_id, direction, quantity, reason, reference_id, created_at)
         VALUES (?1, ?2, ?3, 'in', ?4, ?5, NULL, ?6)
         "#,
-        params![new_id(), item_type, input.item_id, quantity, reason, created_at],
+        params![
+            new_id(),
+            mov_item_type,
+            input.item_id,
+            quantity,
+            reason,
+            created_at
+        ],
     )
     .map_err(|err| err.to_string())?;
 
@@ -1891,21 +2636,51 @@ fn record_waste(input: WasteInput, db: tauri::State<AppDb>) -> Result<WasteEntry
             .map_err(|err| err.to_string())?;
             (material.name, material.cost_per_unit * quantity)
         }
-        "product" => {
-            let product = get_product_for_update(&tx, &input.item_id)?;
-            if product.stock + f64::EPSILON < quantity {
-                return Err(format!("Not enough stock for {}", product.name));
+        "product" | "product_variant" => {
+            let v: ProductVariant = tx
+                .query_row(
+                    r#"
+                    SELECT v.id, v.product_id, v.weight, v.price, v.cost, v.stock, v.low_stock, v.barcode, v.sort_order, v.active
+                    FROM product_variants v
+                    WHERE v.id = ?1 AND v.active = 1
+                    "#,
+                    params![input.item_id],
+                    product_variant_from_row,
+                )
+                .map_err(|_| "Product size/weight (variant) not found or inactive".to_string())?;
+            let (pname, punit): (String, String) = tx
+                .query_row(
+                    "SELECT name, unit_type FROM products WHERE id = ?1",
+                    params![v.product_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| "Product not found".to_string())?;
+            let item_name = line_label_for_variant(&punit, v.weight, &pname);
+            if v.stock + f64::EPSILON < quantity {
+                return Err(format!("Not enough stock for {item_name}"));
             }
-            tx.execute(
-                "UPDATE products SET stock = stock - ?1 WHERE id = ?2",
-                params![quantity, product.id],
-            )
-            .map_err(|err| err.to_string())?;
-            (product.name, product.cost * quantity)
+            let changed = tx
+                .execute(
+                    "UPDATE product_variants SET stock = stock - ?1 WHERE id = ?2",
+                    params![quantity, v.id],
+                )
+                .map_err(|err| err.to_string())?;
+            if changed == 0 {
+                return Err("Could not update variant stock".into());
+            }
+            (item_name, v.cost * quantity)
         }
-        _ => return Err("Waste item type must be product or raw_material".into()),
+        _ => {
+            return Err("Waste item type must be product, product_variant, or raw_material".into())
+        }
     };
 
+    let waste_type = if input.item_type == "raw_material" {
+        "raw_material"
+    } else {
+        "product_variant"
+    };
+    let waste_item_id = input.item_id.clone();
     tx.execute(
         r#"
         INSERT INTO waste_entries
@@ -1914,8 +2689,8 @@ fn record_waste(input: WasteInput, db: tauri::State<AppDb>) -> Result<WasteEntry
         "#,
         params![
             waste_id,
-            input.item_type,
-            input.item_id,
+            waste_type,
+            waste_item_id,
             quantity,
             input.reason,
             cost_loss,
@@ -1931,8 +2706,8 @@ fn record_waste(input: WasteInput, db: tauri::State<AppDb>) -> Result<WasteEntry
         "#,
         params![
             new_id(),
-            input.item_type,
-            input.item_id,
+            waste_type,
+            waste_item_id,
             quantity,
             waste_id,
             created_at
@@ -1944,8 +2719,12 @@ fn record_waste(input: WasteInput, db: tauri::State<AppDb>) -> Result<WasteEntry
 
     Ok(WasteEntry {
         id: waste_id,
-        item_type: input.item_type,
-        item_id: input.item_id,
+        item_type: if input.item_type == "raw_material" {
+            "raw_material".to_string()
+        } else {
+            "product_variant".to_string()
+        },
+        item_id: waste_item_id,
         item_name,
         quantity,
         reason: input.reason,
@@ -1993,16 +2772,7 @@ fn next_invoice_no(conn: &Connection) -> Result<String, String> {
 }
 
 fn get_product_for_update(conn: &Connection, product_id: &str) -> Result<Product, String> {
-    conn.query_row(
-        r#"
-        SELECT id, name, category, unit_type, price, cost, stock, low_stock, barcode, active
-        FROM products
-        WHERE id = ?1 AND active = 1
-        "#,
-        params![product_id],
-        product_from_row,
-    )
-    .map_err(|_| "Product not found".to_string())
+    load_product(conn, product_id, false)
 }
 
 fn get_recipe_for_product(conn: &Connection, product_id: &str) -> Result<Recipe, String> {
@@ -2041,21 +2811,6 @@ fn user_from_row(row: &rusqlite::Row) -> rusqlite::Result<User> {
     })
 }
 
-fn product_from_row(row: &rusqlite::Row) -> rusqlite::Result<Product> {
-    Ok(Product {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        category: row.get(2)?,
-        unit_type: row.get(3)?,
-        price: row.get(4)?,
-        cost: row.get(5)?,
-        stock: row.get(6)?,
-        low_stock: row.get(7)?,
-        barcode: row.get(8)?,
-        active: row.get::<_, i64>(9)? == 1,
-    })
-}
-
 fn raw_material_from_row(row: &rusqlite::Row) -> rusqlite::Result<RawMaterial> {
     Ok(RawMaterial {
         id: row.get(0)?,
@@ -2085,7 +2840,8 @@ fn list_users(conn: &Connection) -> Result<Vec<User>, String> {
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], user_from_row)
+    let rows = stmt
+        .query_map([], user_from_row)
         .map_err(|err| err.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| err.to_string())?;
@@ -2094,20 +2850,18 @@ fn list_users(conn: &Connection) -> Result<Vec<User>, String> {
 
 fn list_products(conn: &Connection) -> Result<Vec<Product>, String> {
     let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT id, name, category, unit_type, price, cost, stock, low_stock, barcode, active
-            FROM products
-            WHERE active = 1
-            ORDER BY category, name
-            "#,
-        )
-        .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], product_from_row)
-        .map_err(|err| err.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| err.to_string())?;
-    Ok(rows)
+        .prepare("SELECT id FROM products WHERE active = 1 ORDER BY category, name")
+        .map_err(|e| e.to_string())?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(load_product(conn, &id, true)?);
+    }
+    Ok(out)
 }
 
 fn list_raw_materials(conn: &Connection) -> Result<Vec<RawMaterial>, String> {
@@ -2121,14 +2875,18 @@ fn list_raw_materials(conn: &Connection) -> Result<Vec<RawMaterial>, String> {
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], raw_material_from_row)
+    let rows = stmt
+        .query_map([], raw_material_from_row)
         .map_err(|err| err.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
-fn list_recipe_ingredients(conn: &Connection, recipe_id: &str) -> Result<Vec<RecipeIngredient>, String> {
+fn list_recipe_ingredients(
+    conn: &Connection,
+    recipe_id: &str,
+) -> Result<Vec<RecipeIngredient>, String> {
     let mut stmt = conn
         .prepare(
             r#"
@@ -2140,18 +2898,19 @@ fn list_recipe_ingredients(conn: &Connection, recipe_id: &str) -> Result<Vec<Rec
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map(params![recipe_id], |row| {
-        Ok(RecipeIngredient {
-            material_id: row.get(0)?,
-            material_name: row.get(1)?,
-            unit: row.get(2)?,
-            quantity: row.get(3)?,
-            cost_per_unit: row.get(4)?,
+    let rows = stmt
+        .query_map(params![recipe_id], |row| {
+            Ok(RecipeIngredient {
+                material_id: row.get(0)?,
+                material_name: row.get(1)?,
+                unit: row.get(2)?,
+                quantity: row.get(3)?,
+                cost_per_unit: row.get(4)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -2271,26 +3030,28 @@ fn list_sale_items(conn: &Connection, sale_id: &str) -> Result<Vec<SaleLine>, St
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT product_id, product_name, quantity, unit_price, discount, line_total
+            SELECT product_id, product_variant_id, product_name, quantity, unit_price, discount, line_total
             FROM sale_items
             WHERE sale_id = ?1
             ORDER BY rowid
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map(params![sale_id], |row| {
-        Ok(SaleLine {
-            product_id: row.get(0)?,
-            product_name: row.get(1)?,
-            quantity: row.get(2)?,
-            unit_price: row.get(3)?,
-            discount: row.get(4)?,
-            line_total: row.get(5)?,
+    let rows = stmt
+        .query_map(params![sale_id], |row| {
+            Ok(SaleLine {
+                product_id: row.get(0)?,
+                product_variant_id: row.get::<_, Option<String>>(1)?,
+                product_name: row.get(2)?,
+                quantity: row.get(3)?,
+                unit_price: row.get(4)?,
+                discount: row.get(5)?,
+                line_total: row.get(6)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -2301,32 +3062,45 @@ fn list_movements(conn: &Connection) -> Result<Vec<InventoryMovement>, String> {
             SELECT im.id, im.item_type, im.item_id,
                    CASE im.item_type
                      WHEN 'product' THEN COALESCE(p.name, im.item_id)
+                     WHEN 'product_variant' THEN COALESCE(
+                       pv_prod.name || ' — ' || CASE pv_prod.unit_type
+                         WHEN 'unit' THEN printf('%.0f g', COALESCE(pv.weight, 0))
+                         WHEN 'g' THEN printf('%.0f g', COALESCE(pv.weight, 0))
+                         WHEN 'kg' THEN printf('%s kg', COALESCE(printf('%g', pv.weight), ''))
+                         WHEN 'lb' THEN printf('%s lb', COALESCE(printf('%g', pv.weight), ''))
+                         ELSE printf('%g', COALESCE(pv.weight, 0))
+                       END,
+                       im.item_id
+                     )
                      ELSE COALESCE(rm.name, im.item_id)
                    END AS item_name,
                    im.direction, im.quantity, im.reason, im.created_at
             FROM inventory_movements im
             LEFT JOIN products p ON p.id = im.item_id AND im.item_type = 'product'
+            LEFT JOIN product_variants pv ON pv.id = im.item_id AND im.item_type = 'product_variant'
+            LEFT JOIN products pv_prod ON pv_prod.id = pv.product_id
             LEFT JOIN raw_materials rm ON rm.id = im.item_id AND im.item_type = 'raw_material'
             ORDER BY im.created_at DESC
             LIMIT 40
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], |row| {
-        Ok(InventoryMovement {
-            id: row.get(0)?,
-            item_type: row.get(1)?,
-            item_id: row.get(2)?,
-            item_name: row.get(3)?,
-            direction: row.get(4)?,
-            quantity: row.get(5)?,
-            reason: row.get(6)?,
-            created_at: row.get(7)?,
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(InventoryMovement {
+                id: row.get(0)?,
+                item_type: row.get(1)?,
+                item_id: row.get(2)?,
+                item_name: row.get(3)?,
+                direction: row.get(4)?,
+                quantity: row.get(5)?,
+                reason: row.get(6)?,
+                created_at: row.get(7)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -2337,32 +3111,45 @@ fn list_waste_entries(conn: &Connection) -> Result<Vec<WasteEntry>, String> {
             SELECT w.id, w.item_type, w.item_id,
                    CASE w.item_type
                      WHEN 'product' THEN COALESCE(p.name, w.item_id)
+                     WHEN 'product_variant' THEN COALESCE(
+                       pvw.name || ' — ' || CASE pvw.unit_type
+                         WHEN 'unit' THEN printf('%.0f g', COALESCE(pvwv.weight, 0))
+                         WHEN 'g' THEN printf('%.0f g', COALESCE(pvwv.weight, 0))
+                         WHEN 'kg' THEN printf('%s kg', COALESCE(printf('%g', pvwv.weight), ''))
+                         WHEN 'lb' THEN printf('%s lb', COALESCE(printf('%g', pvwv.weight), ''))
+                         ELSE printf('%g', COALESCE(pvwv.weight, 0))
+                       END,
+                       w.item_id
+                     )
                      ELSE COALESCE(rm.name, w.item_id)
                    END AS item_name,
                    w.quantity, w.reason, w.cost_loss, w.created_at
             FROM waste_entries w
             LEFT JOIN products p ON p.id = w.item_id AND w.item_type = 'product'
+            LEFT JOIN product_variants pvwv ON pvwv.id = w.item_id AND w.item_type = 'product_variant'
+            LEFT JOIN products pvw ON pvw.id = pvwv.product_id
             LEFT JOIN raw_materials rm ON rm.id = w.item_id AND w.item_type = 'raw_material'
             ORDER BY w.created_at DESC
             LIMIT 40
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], |row| {
-        Ok(WasteEntry {
-            id: row.get(0)?,
-            item_type: row.get(1)?,
-            item_id: row.get(2)?,
-            item_name: row.get(3)?,
-            quantity: row.get(4)?,
-            reason: row.get(5)?,
-            cost_loss: row.get(6)?,
-            created_at: row.get(7)?,
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WasteEntry {
+                id: row.get(0)?,
+                item_type: row.get(1)?,
+                item_id: row.get(2)?,
+                item_name: row.get(3)?,
+                quantity: row.get(4)?,
+                reason: row.get(5)?,
+                cost_loss: row.get(6)?,
+                created_at: row.get(7)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -2377,18 +3164,19 @@ fn list_expenses(conn: &Connection) -> Result<Vec<Expense>, String> {
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], |row| {
-        Ok(Expense {
-            id: row.get(0)?,
-            category: row.get(1)?,
-            amount: row.get(2)?,
-            note: row.get(3)?,
-            created_at: row.get(4)?,
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(Expense {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                amount: row.get(2)?,
+                note: row.get(3)?,
+                created_at: row.get(4)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
@@ -2404,25 +3192,28 @@ fn list_production_batches(conn: &Connection) -> Result<Vec<ProductionBatch>, St
             "#,
         )
         .map_err(|err| err.to_string())?;
-    let rows = stmt.query_map([], |row| {
-        Ok(ProductionBatch {
-            id: row.get(0)?,
-            product_id: row.get(1)?,
-            product_name: row.get(2)?,
-            quantity: row.get(3)?,
-            total_cost: row.get(4)?,
-            notes: row.get(5)?,
-            created_at: row.get(6)?,
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(ProductionBatch {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                product_name: row.get(2)?,
+                quantity: row.get(3)?,
+                total_cost: row.get(4)?,
+                notes: row.get(5)?,
+                created_at: row.get(6)?,
+            })
         })
-    })
-    .map_err(|err| err.to_string())?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| err.to_string())?;
     Ok(rows)
 }
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let db = AppDb::connect(app.handle()).expect("failed to initialize local database");
@@ -2447,9 +3238,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             login,
+            create_staff,
+            update_user,
+            deactivate_user,
+            change_own_password,
             get_app_data,
             create_product,
             update_product,
+            set_product_image,
+            clear_product_image,
             delete_product,
             create_raw_material,
             update_raw_material,

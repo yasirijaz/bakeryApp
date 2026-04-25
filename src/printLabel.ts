@@ -1,5 +1,6 @@
 import JsBarcode from "jsbarcode";
-import type { Product } from "./types";
+import { lineLabelForVariant } from "./units";
+import type { Product, ProductVariant } from "./types";
 
 const money = new Intl.NumberFormat("en-PK", {
   style: "currency",
@@ -35,13 +36,13 @@ function barcodeSvgString(value: string): string {
 
 /**
  * Prints a 2"×1" shelf label via the system print dialog (Tauri / browser).
- * Uses CODE128 when a product barcode is set; otherwise a name + price tag only.
+ * Uses CODE128 when the variant barcode is set; otherwise a name + price tag only.
  */
-export function printProductLabel(product: Product): void {
-  const bc = product.barcode?.trim();
+export function printProductLabel(product: Product, variant: ProductVariant): void {
+  const bc = variant.barcode?.trim();
   const barcodeBlock = bc
     ? `<div class="barcode-wrap">${barcodeSvgString(bc)}</div>`
-    : `<p class="no-barcode">Add a barcode on this product for a scannable code at checkout.</p>`;
+    : `<p class="no-barcode">Add a barcode on this size/weight for a scannable code at checkout.</p>`;
 
   const html = `<!DOCTYPE html>
 <html>
@@ -77,6 +78,7 @@ body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.item-weight { font-size: 7pt; color: #333; line-height: 1.1; }
 .barcode-wrap { width: 100%; display: flex; justify-content: center; align-items: center; }
 .barcode-wrap svg { max-width: 1.7in; height: auto; }
 .no-barcode { font-size: 6.5pt; color: #555; margin: 0; line-height: 1.2; }
@@ -88,10 +90,10 @@ body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   <div class="label">
     <div class="top">
       <div class="category">${esc(product.category)}</div>
-      <div class="name">${esc(product.name)}</div>
+      <div class="name">${esc(lineLabelForVariant(product, variant))}</div>
     </div>
     ${barcodeBlock}
-    <div class="price">${esc(money.format(product.price))} / ${esc(String(product.unit_type))}</div>
+    <div class="price">${esc(money.format(variant.price))} / ${esc(String(product.unit_type))}</div>
   </div>
 </body>
 </html>`;

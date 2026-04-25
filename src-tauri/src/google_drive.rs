@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use tauri::Manager;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use tauri::Manager;
 
 use crate::AppDb;
 
@@ -88,7 +88,8 @@ pub fn redirect_url() -> String {
 }
 
 fn serve_ok_page(stream: &mut TcpStream) {
-    let body = b"<!doctype html><meta charset='utf-8'/><p>Account linked. You can close this window.</p>";
+    let body =
+        b"<!doctype html><meta charset='utf-8'/><p>Account linked. You can close this window.</p>";
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -105,10 +106,7 @@ fn parse_code_from_get(req_bytes: &[u8], expected_state: &str) -> Option<String>
     if !first.starts_with("GET ") {
         return None;
     }
-    let path = first
-        .strip_prefix("GET ")?
-        .split_whitespace()
-        .next()?;
+    let path = first.strip_prefix("GET ")?.split_whitespace().next()?;
     if path == "/favicon.ico" {
         return None;
     }
@@ -230,7 +228,9 @@ pub fn run_oauth_flow_sync(db: &AppDb) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     if let Some(refresh) = tr.refresh_token {
         db.set_kv(K_REFRESH, &refresh)?;
-        return Ok("Google Drive connected. Your backup folder will be 'Bakery POS Backups'.".to_string());
+        return Ok(
+            "Google Drive connected. Your backup folder will be 'Bakery POS Backups'.".to_string(),
+        );
     }
     if db
         .get_kv(K_REFRESH)
@@ -287,7 +287,11 @@ fn find_or_create_folder(access: &str) -> Result<String, String> {
     let list = client
         .get(&format!("{DRIVE_BASE}/files"))
         .bearer_auth(access)
-        .query(&[("q", q.as_str()), ("fields", "files(id)"), ("pageSize", "5")])
+        .query(&[
+            ("q", q.as_str()),
+            ("fields", "files(id)"),
+            ("pageSize", "5"),
+        ])
         .send()
         .map_err(|e| e.to_string())?
         .error_for_status()
