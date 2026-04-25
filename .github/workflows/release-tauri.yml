@@ -1,0 +1,49 @@
+# Builds the Windows app and creates a release on *this* GitHub repo.
+#
+# Why no release on yasirijaz/bakeryApp?
+#   - Pushing tags to origin https://github.com/.../BakeryPOS creates releases on BakeryPOS, not bakeryApp.
+#   - Point origin at bakeryApp, or: git remote add bakeryapp https://github.com/yasirijaz/bakeryApp.git
+#   - Commit and push this file so Actions exists on the server (Settings → Actions enabled).
+#   - Repo secret: Settings → Secrets → TAURI_SIGNING_PRIVATE_KEY = full text of minisign private key (not a GitHub PAT).
+#
+# Create a release: bump package.json version, then:
+#   git tag v0.1.0
+#   git push bakeryapp main && git push bakeryapp v0.1.0
+# (Use your remote name; local `.\publish.ps1` only builds — it does not upload to GitHub.)
+
+name: Release Tauri
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish-tauri:
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Sync version
+        run: npm run sync-version
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "Bakery POS ${{ github.ref_name }}"
+          releaseBody: "Download the Windows installer from Assets. The app updates from Settings when a new release is published."
+          includeUpdaterJson: true
