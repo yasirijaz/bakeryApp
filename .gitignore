@@ -5,8 +5,9 @@ package-lock.json
 .env.*
 src-tauri/target/
 src-tauri/bakerypos.key
+src-tauri/bakerypos.key.pub
 dist/
 releases/
 publish.ps1
+src-tauri/Cargo.toml
 src-tauri/Cargo.lock
-src-tauri/bakerypos.key.pub
